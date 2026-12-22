@@ -144,7 +144,7 @@ restart_stale_tunnels() {
   [ -n "${stale// /}" ] || return 0
   warn "still running the previous pol version: $stale"
   if [ -t 0 ] && ! ask_yn "restart them now to use $("$BIN" -version 2>/dev/null)? [Y/n]:" y; then
-    warn "not restarted — they keep the old version until you restart them (menu option 3)"
+    warn "not restarted — they keep the old version until you restart them (Manage a tunnel -> Restart)"
     return 0
   fi
   for n in $stale; do
@@ -558,7 +558,7 @@ confirm_create() {
 }
 
 create_reverse_server() {
-  local name tr bind enc perf token line f ports=() first p
+  local name tr bind enc perf udp token line f ports=() first p
   step "Reverse tunnel, Iran server" "— users connect here; the Kharej server connects to this one"
   ask name "tunnel name" "$(default_name main)" v_new_name || return 1
   step "Transport" "— how the two servers talk; must be the same on both"
@@ -578,13 +578,14 @@ create_reverse_server() {
     fi
     ports+=("$line")
   done
+  if ask_yn "$(printf '\n  forward UDP on these ports too (games, calls, QUIC)? [y/%sN%s]:' "$C_CYN" "$C_RESET")" n; then udp=true; else udp=false; fi
   step "Performance" "— use the same profile on both servers"
   choose perf 2 "${T_PROFILES[@]}" || return 1
   if ask_yn "$(printf '\n  encrypt the tunnel (AES-256-GCM)? [%sY%s/n]:' "$C_CYN" "$C_RESET")" y; then enc=true; else enc=false; fi
 
   section "Summary"
   kv name "$name"; kv kind "reverse tunnel, Iran server"; kv transport "$tr"; kv port "$bind  (the Kharej server connects to it)"
-  kv "public" "${ports[*]}"; kv profile "$perf"; kv encryption "$enc"
+  kv "public" "${ports[*]}  ($(if [ "$udp" = true ]; then printf 'TCP and UDP'; else printf 'TCP only'; fi))"; kv profile "$perf"; kv encryption "$enc"
   confirm_create || return 1
 
   token="$(gen_token)"
@@ -595,6 +596,7 @@ create_reverse_server() {
     echo "transport = \"$tr\""
     echo "token = \"$token\""
     echo "encryption = $enc"
+    echo "accept_udp = $udp"
     echo "performance = \"$perf\""
     echo "heartbeat = 20"
     echo "web_port = $(next_web_port)"
@@ -791,7 +793,7 @@ create_from_code() {
       confirm_create || return 1
       write_direct "$name" client "$addr" "$token" "$lip" "$pip" "${car:-udp}" "${paths:-1}" "$amtu" "$sni"
       finish_create "$name" ;;
-    *) err "this code is for a kind of tunnel this version does not know — update pol (u) and try again"; return 1 ;;
+    *) err "this code is for a kind of tunnel this version does not know — update pol (Install / update) and try again"; return 1 ;;
   esac
 }
 
@@ -936,7 +938,7 @@ draw_tunnel() {
       kv kind "reverse tunnel, Iran server — users connect to this one"
       kv transport "$(cfg_get "$f" transport)   encryption $(on_off "$(cfg_get "$f" encryption)")   profile $(p="$(cfg_get "$f" performance)"; printf '%s' "${p:-balance}")"
       kv listens "$(cfg_get "$f" bind_addr)  (the Kharej server connects here)"
-      kv public "$(cfg_get "$f" ports | tr -d '[]"' | sed 's/,/  /g')" ;;
+      kv public "$(cfg_get "$f" ports | tr -d '[]"' | sed 's/,/  /g')  ($(if [ "$(cfg_get "$f" accept_udp)" = true ]; then printf 'TCP and UDP'; else printf 'TCP only'; fi))" ;;
     "reverse client")
       kv kind "reverse tunnel, Kharej server — connects out to the Iran server"
       kv transport "$(cfg_get "$f" transport)   encryption $(on_off "$(cfg_get "$f" encryption)")   profile $(p="$(cfg_get "$f" performance)"; printf '%s' "${p:-balance}")"

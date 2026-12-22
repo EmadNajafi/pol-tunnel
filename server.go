@@ -2,6 +2,7 @@ package main
 
 import (
 	"encoding/binary"
+	"errors"
 	"io"
 	"net"
 	"sync"
@@ -210,7 +211,9 @@ func (s *Server) requestConns(n int) {
 
 // poolPinger keeps idle pooled conns warm and weeds out dead ones.
 func (s *Server) poolPinger() {
-	t := time.NewTicker(s.cfg.Heartbeat)
+	// often enough that a conn whose path died is known to be bad (its last
+	// ping is not acknowledged, see connStalled) before a visitor gets it
+	t := time.NewTicker(min(s.cfg.Heartbeat, sessionPing))
 	defer t.Stop()
 	for range t.C {
 		for i, n := 0, len(s.pool); i < n; i++ {
@@ -221,6 +224,10 @@ func (s *Server) poolPinger() {
 			}
 			if c == nil {
 				break
+			}
+			if connStalled(c) {
+				c.Close()
+				continue
 			}
 			c.SetWriteDeadline(time.Now().Add(5 * time.Second))
 			_, err := c.Write([]byte{protoPing})
@@ -239,10 +246,17 @@ func (s *Server) poolPinger() {
 }
 
 func (s *Server) takeDataConn() (net.Conn, error) {
-	select {
-	case c := <-s.pool:
-		return c, nil
-	default:
+	for {
+		select {
+		case c := <-s.pool:
+			if connStalled(c) {
+				c.Close() // its path is dead; the visitor would only hang on it
+				continue
+			}
+			return c, nil
+		default:
+		}
+		break
 	}
 	s.requestConns(1) // ask the client for exactly one more (1:1, no request storms)
 	select {
@@ -253,26 +267,49 @@ func (s *Server) takeDataConn() (net.Conn, error) {
 	}
 }
 
+// pickSession chooses the mux session for a new visitor: the least loaded one
+// that answers. A session whose path went silent loses its users one by one,
+// so by load alone it soon looked like the best choice and got every new
+// visitor until it was finally closed, a minute or more later.
+func (s *Server) pickSession() *Session {
+	s.sessMu.Lock()
+	defer s.sessMu.Unlock()
+	n := len(s.sessions)
+	if n == 0 {
+		return nil
+	}
+	s.rr++ // rotate the start, so ties are spread
+	var best *Session
+	var bestSilent time.Duration
+	for i := 0; i < n; i++ {
+		x := s.sessions[(s.rr+i)%n]
+		if x.IsClosed() {
+			continue
+		}
+		silent := x.silentFor()
+		if silent < sessionSuspect {
+			silent = 0 // answering
+		}
+		if best == nil || silent < bestSilent || (silent == bestSilent && x.NumStreams() < best.NumStreams()) {
+			best, bestSilent = x, silent
+		}
+	}
+	return best
+}
+
 // open returns a tunnel stream to the client that will forward to target.
 func (s *Server) open(proto byte, target, src string) (io.ReadWriteCloser, error) {
 	if isMux(s.cfg.Transport) {
-		s.sessMu.Lock()
-		var best *Session
-		if n := len(s.sessions); n > 0 {
-			// round robin start, then pick the least loaded session
-			s.rr++
-			for i := 0; i < n; i++ {
-				x := s.sessions[(s.rr+i)%n]
-				if !x.IsClosed() && (best == nil || x.NumStreams() < best.NumStreams()) {
-					best = x
-				}
+		for attempt := 0; attempt < 3; attempt++ {
+			best := s.pickSession()
+			if best == nil {
+				break
 			}
+			if st, err := best.Open(proto, target, src); err == nil {
+				return st, nil
+			} // it closed under us: try another
 		}
-		s.sessMu.Unlock()
-		if best == nil {
-			return nil, errNoConn
-		}
-		return best.Open(proto, target, src)
+		return nil, errNoConn
 	}
 	for attempt := 0; attempt < 3; attempt++ {
 		c, err := s.takeDataConn()
@@ -312,7 +349,7 @@ func (s *Server) listenTCP(pm PortMap) error {
 				t, err := s.open(protoTCP, pm.Target, c.RemoteAddr().String())
 				if err != nil {
 					logf("warn", "%s: %v", pm.Listen, err)
-					c.Close()
+					resetConn(c)
 					return
 				}
 				pipe(c, t, st)
@@ -327,8 +364,9 @@ func (s *Server) listenTCP(pm PortMap) error {
 const maxUDPPeers = 4096
 
 type udpPeer struct {
-	stream io.ReadWriteCloser
+	stream io.ReadWriteCloser // nil until the tunnel stream is open
 	out    chan []byte
+	gone   chan struct{} // closed when the peer is dropped
 	last   time.Time
 }
 
@@ -345,86 +383,116 @@ func (s *Server) listenUDP(pm PortMap) error {
 	logf("info", "forwarding udp %s -> client %s", pm.Listen, pm.Target)
 	var mu sync.Mutex
 	peers := map[string]*udpPeer{}
+	drop := func(key string, p *udpPeer) { // safe to call more than once
+		mu.Lock()
+		if peers[key] != p {
+			mu.Unlock()
+			return
+		}
+		delete(peers, key)
+		close(p.gone)
+		st.Active.Add(-1)
+		stream := p.stream
+		mu.Unlock()
+		if stream != nil {
+			stream.Close()
+		}
+	}
 
 	go func() { // idle reaper
 		for range time.Tick(s.cfg.UDPIdle / 2) {
+			idle := map[string]*udpPeer{}
 			mu.Lock()
 			for k, p := range peers {
 				if time.Since(p.last) > s.cfg.UDPIdle {
-					p.stream.Close()
-					close(p.out)
-					delete(peers, k)
-					st.Active.Add(-1)
+					idle[k] = p
 				}
 			}
 			mu.Unlock()
+			for k, p := range idle {
+				drop(k, p)
+			}
 		}
 	}()
+
+	// serve opens one visitor's tunnel stream and carries its datagrams. It has
+	// its own goroutine: opening can wait for the client, and doing that in the
+	// socket's read loop froze every other visitor on the port meanwhile.
+	serve := func(key string, p *udpPeer, addr *net.UDPAddr) {
+		defer drop(key, p)
+		stream, err := s.open(protoUDP, pm.Target, key)
+		if err != nil {
+			logf("warn", "udp %s: %v", pm.Listen, err)
+			return
+		}
+		mu.Lock()
+		if peers[key] != p { // went idle while we waited
+			mu.Unlock()
+			stream.Close()
+			return
+		}
+		p.stream = stream
+		mu.Unlock()
+		go func() { // tunnel -> visitor
+			defer drop(key, p)
+			rb := make([]byte, 65535)
+			for {
+				n, err := readDatagram(stream, rb)
+				if err != nil {
+					return
+				}
+				st.BytesOut.Add(int64(n))
+				uc.WriteToUDP(rb[:n], addr)
+			}
+		}()
+		for { // visitor -> tunnel
+			select {
+			case pkt := <-p.out:
+				if writeDatagram(stream, pkt) != nil {
+					return
+				}
+				st.BytesIn.Add(int64(len(pkt)))
+			case <-p.gone:
+				return
+			}
+		}
+	}
 
 	go func() {
 		buf := make([]byte, 65535)
 		for {
 			n, addr, err := uc.ReadFromUDP(buf)
 			if err != nil {
-				logf("error", "udp %s: %v", pm.Listen, err)
-				return
+				if errors.Is(err, net.ErrClosed) {
+					logf("error", "udp %s: %v", pm.Listen, err)
+					return
+				}
+				time.Sleep(10 * time.Millisecond) // a passing socket error
+				continue
 			}
 			pkt := append([]byte(nil), buf[:n]...)
 			key := addr.String()
 			mu.Lock()
 			p := peers[key]
-			if p == nil && len(peers) >= maxUDPPeers {
-				// a flood of datagrams from made-up sources must not grow state without bound
-				mu.Unlock()
-				logf("debug", "udp %s: %d peers already, dropping a new one", pm.Listen, maxUDPPeers)
-				continue
-			}
 			if p == nil {
-				t, err := s.open(protoUDP, pm.Target, key)
-				if err != nil {
+				if len(peers) >= maxUDPPeers {
+					// a flood of datagrams from made-up sources must not grow state without bound
 					mu.Unlock()
-					logf("warn", "udp %s: %v", pm.Listen, err)
+					logf("debug", "udp %s: %d peers already, dropping a new one", pm.Listen, maxUDPPeers)
 					continue
 				}
-				p = &udpPeer{stream: t, out: make(chan []byte, s.cfg.ChannelSize)}
+				p = &udpPeer{out: make(chan []byte, s.cfg.ChannelSize), gone: make(chan struct{})}
 				peers[key] = p
 				st.Active.Add(1)
 				st.Total.Add(1)
-				go func(p *udpPeer, addr *net.UDPAddr, key string) { // tunnel -> visitor
-					rb := make([]byte, 65535)
-					for {
-						n, err := readDatagram(p.stream, rb)
-						if err != nil {
-							p.stream.Close()
-							mu.Lock()
-							if peers[key] == p {
-								delete(peers, key)
-								close(p.out)
-								st.Active.Add(-1)
-							}
-							mu.Unlock()
-							return
-						}
-						st.BytesOut.Add(int64(n))
-						uc.WriteToUDP(rb[:n], addr)
-					}
-				}(p, addr, key)
-				go func(p *udpPeer) { // visitor -> tunnel
-					for pkt := range p.out {
-						if writeDatagram(p.stream, pkt) != nil {
-							p.stream.Close()
-							return
-						}
-						st.BytesIn.Add(int64(len(pkt)))
-					}
-				}(p)
+				go serve(key, p, addr)
 			}
 			p.last = time.Now()
+			mu.Unlock()
 			select {
 			case p.out <- pkt:
 			default: // queue full: drop, like a real UDP link would
 			}
-			mu.Unlock()
 		}
 	}()
 	return nil

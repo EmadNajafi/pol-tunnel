@@ -40,15 +40,30 @@ type closeWriter interface{ CloseWrite() error }
 
 var bufPool = sync.Pool{New: func() any { b := make([]byte, 32*1024); return &b }}
 
-// pipe copies both ways with proper half-close, then closes both ends.
+// pipe copies both ways with proper half-close, then closes both ends. A read
+// that ends in anything but a normal end of file, or a failed write, resets
+// both ends instead, so a cut transfer never looks like a finished one.
 func pipe(a, b io.ReadWriteCloser, st *Stat) {
 	if st != nil {
 		st.Active.Add(1)
 		st.Total.Add(1)
 		defer st.Active.Add(-1)
 	}
+	live := &[2]io.Closer{a, b}
+	livePipes.Store(live, struct{}{})
+	defer livePipes.Delete(live)
+
 	var wg sync.WaitGroup
 	wg.Add(2)
+	var once sync.Once
+	failed := false // written inside once, read after wg.Wait
+	fail := func() {
+		once.Do(func() {
+			failed = true
+			resetConn(a)
+			resetConn(b)
+		})
+	}
 	cp := func(dst, src io.ReadWriteCloser, counter *atomic.Int64) {
 		defer wg.Done()
 		bp := bufPool.Get().(*[]byte)
@@ -58,16 +73,19 @@ func pipe(a, b io.ReadWriteCloser, st *Stat) {
 			n, err := src.Read(buf)
 			if n > 0 {
 				if _, werr := dst.Write(buf[:n]); werr != nil {
-					src.Close()
-					dst.Close()
+					fail()
 					return
 				}
 				if counter != nil {
 					counter.Add(int64(n))
 				}
 			}
-			if err != nil {
+			if err == io.EOF {
 				break
+			}
+			if err != nil {
+				fail()
+				return
 			}
 		}
 		if cw, ok := dst.(closeWriter); ok {
@@ -84,6 +102,9 @@ func pipe(a, b io.ReadWriteCloser, st *Stat) {
 	go cp(b, a, in)  // visitor -> tunnel
 	go cp(a, b, out) // tunnel -> visitor
 	wg.Wait()
+	if failed {
+		return // resetConn owns both ends (it may still be delivering a tail)
+	}
 	a.Close()
 	b.Close()
 }

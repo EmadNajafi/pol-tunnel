@@ -38,7 +38,10 @@ const (
 
 	maxRTO        = 8 * time.Second
 	arqInitialRTO = 600 * time.Millisecond // before the first round-trip sample
-	idleKeepTk    = 50                     // ticks (×interval) of idleness before a keepalive PING
+
+	arqPingEvery = 3 * time.Second  // send something at least this often
+	arqSilent    = 45 * time.Second // nothing at all received for this long: the peer is gone
+	arqLinger    = 30 * time.Second // after Close: give up when the queue makes no progress for this long
 )
 
 // arqTune is the ARQ tuning. A conn takes the current one when it is created
@@ -122,7 +125,13 @@ type arqConn struct {
 	rStream     []byte
 	rEOF        bool
 	acks        []uint32
+	ackUna      bool // send a cumulative ack: something arrived that we could not keep
 
+	lastSentAt   time.Time // when anything was last sent
+	lastRecvAt   time.Time // when anything last arrived
+	lastProgress time.Time // when the send queue last got shorter (or Close was called)
+
+	closing  bool // Close was called; the queue is still being delivered
 	closed   bool
 	closeErr error
 
@@ -143,6 +152,8 @@ func newARQ(send func([]byte) error, local, remote net.Addr) *arqConn {
 		tokens:      float64(t.initCwnd),
 		rcvBuf:      map[uint32]*seg{},
 	}
+	now := time.Now()
+	c.lastSentAt, c.lastRecvAt, c.lastProgress = now, now, now
 	c.rc = sync.NewCond(&c.mu)
 	go c.updater()
 	return c
@@ -204,6 +215,7 @@ func (c *arqConn) signal() {
 func (c *arqConn) input(data []byte) {
 	c.mu.Lock()
 	woke := false
+	c.lastRecvAt = time.Now()
 	for len(data) >= arqHeader {
 		cmd := data[0]
 		flags := data[1]
@@ -258,6 +270,9 @@ func (c *arqConn) processUna(una uint32) {
 		c.sndUna = s.seq + 1
 		n++
 	}
+	if n > 0 {
+		c.lastProgress = time.Now()
+	}
 	c.grow(n)
 	c.rc.Broadcast()
 }
@@ -278,6 +293,9 @@ func (c *arqConn) processAck(seq uint32) {
 		c.sndUna = c.sndBuf[0].seq + 1
 		c.sndBuf = c.sndBuf[1:]
 		n++
+	}
+	if n > 0 {
+		c.lastProgress = time.Now()
 	}
 	c.grow(n)
 	c.rc.Broadcast()
@@ -309,7 +327,7 @@ func (c *arqConn) clampCwnd() {
 // pinned a conn near its floor (about 1-2 Mbit/s at 80 ms). Now a loss share
 // under the profile's tolerance is taken as the path's noise and ignored;
 // above it the window is cut by that share (at most half), which settles just
-// under a rate limit; and without congestion it grows by an eighth per round.
+// under a rate limit; and without congestion it grows by a sixteenth per round.
 func (c *arqConn) endRound(now time.Time) {
 	round := c.srtt
 	if round < 50*time.Millisecond {
@@ -353,8 +371,14 @@ func (c *arqConn) endRound(now time.Time) {
 }
 
 func (c *arqConn) onPush(seq uint32, flags byte, payload []byte) {
-	c.acks = append(c.acks, seq) // ack even duplicates/out-of-window frames
-	if seqLess(seq, c.rcvNext) || seq-c.rcvNext >= uint32(c.t.recvWnd) {
+	if !seqLess(seq, c.rcvNext) && seq-c.rcvNext >= uint32(c.t.recvWnd) {
+		// Beyond the window: it is dropped, so it must not be acknowledged (the
+		// sender would never send it again). Tell it what we do have instead.
+		c.ackUna = true
+		return
+	}
+	c.acks = append(c.acks, seq) // duplicates too: their ack may have been lost
+	if seqLess(seq, c.rcvNext) {
 		return
 	}
 	if _, dup := c.rcvBuf[seq]; dup {
@@ -374,6 +398,9 @@ func (c *arqConn) onPush(seq uint32, flags byte, payload []byte) {
 		}
 		c.rcvNext++
 	}
+	if c.closing {
+		c.rStream = nil // nobody will read it
+	}
 	c.rc.Broadcast()
 }
 
@@ -381,6 +408,9 @@ func (c *arqConn) Read(p []byte) (int, error) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	for {
+		if c.closing {
+			return 0, errARQClosed
+		}
 		if len(c.rStream) > 0 {
 			n := copy(p, c.rStream)
 			c.rStream = c.rStream[n:]
@@ -435,7 +465,7 @@ func (c *arqConn) sendWindow() int {
 func (c *arqConn) Write(p []byte) (int, error) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	if c.closed || c.finSent {
+	if c.closed || c.finSent || c.closing {
 		return 0, errARQClosed
 	}
 	total := len(p)
@@ -448,7 +478,7 @@ func (c *arqConn) Write(p []byte) (int, error) {
 				return total - len(p), timeoutErr{}
 			}
 			c.rc.Wait()
-			if c.closed || c.finSent {
+			if c.closed || c.finSent || c.closing {
 				return total - len(p), errARQClosed
 			}
 		}
@@ -467,7 +497,7 @@ func (c *arqConn) Write(p []byte) (int, error) {
 func (c *arqConn) CloseWrite() error {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	if c.finSent || c.closed {
+	if c.finSent || c.closed || c.closing {
 		return nil
 	}
 	c.finSent = true
@@ -483,22 +513,52 @@ func (c *arqConn) CloseWrite() error {
 func (c *arqConn) updater() {
 	t := time.NewTicker(c.t.interval)
 	defer t.Stop()
-	idle := 0
 	for {
 		select {
 		case <-t.C:
-			idle++
 		case <-c.wk:
-			idle = 0
 		}
 		c.mu.Lock()
 		if c.closed {
 			c.mu.Unlock()
 			return
 		}
-		c.flush(idle)
+		c.flush()
+		c.checkAlive()
 		c.mu.Unlock()
 	}
+}
+
+// checkAlive ends the conn when it is finished or the peer is gone.
+func (c *arqConn) checkAlive() {
+	if c.closed {
+		return
+	}
+	now := time.Now()
+	if c.closing {
+		limit := arqLinger
+		if c.lastAckAt.IsZero() {
+			limit = 2 * time.Second // the peer never answered at all
+		}
+		if c.pending() == 0 || now.Sub(c.lastProgress) > limit {
+			c.reset(errARQClosed)
+		}
+		return
+	}
+	// Each side sends something every arqPingEvery, so this much silence means
+	// many keepalives in a row were lost.
+	if now.Sub(c.lastRecvAt) > arqSilent {
+		c.reset(errPeerSilent)
+	}
+}
+
+// stalled reports whether the path looks dead right now: nothing arrived for
+// several keepalive periods, or the oldest segment was resent repeatedly.
+func (c *arqConn) stalled() bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	silent := time.Since(c.lastRecvAt)
+	return c.closed || silent > 3*arqPingEvery || (silent > time.Second && len(c.sndBuf) > 0 && c.sndBuf[0].xmit >= 3)
 }
 
 // recvWindow is the free receive window advertised to the peer, in segments.
@@ -513,7 +573,7 @@ func (c *arqConn) recvWindow() uint16 {
 	return uint16(free)
 }
 
-func (c *arqConn) flush(idle int) {
+func (c *arqConn) flush() {
 	now := time.Now()
 	wnd := c.recvWindow()
 
@@ -537,9 +597,9 @@ func (c *arqConn) flush(idle int) {
 	c.acks = c.acks[:0]
 	// Redundant cumulative ack whenever we delivered new in-order data: carries
 	// `una` (= rcvNext) so the sender keeps advancing even if selective acks are lost.
-	if c.rcvNext != c.lastAckSent {
+	if c.rcvNext != c.lastAckSent || c.ackUna {
 		addAck(c.rcvNext)
-		c.lastAckSent = c.rcvNext
+		c.lastAckSent, c.ackUna = c.rcvNext, false
 	}
 	c.sendOut()
 
@@ -638,7 +698,9 @@ func (c *arqConn) flush(idle int) {
 	}
 	c.endRound(now)
 
-	if idle >= idleKeepTk && len(c.sndBuf) == 0 && len(c.sndQueue) == 0 {
+	// Keepalive. (It used to go out on every tick once idle: 100 packets a
+	// second for each idle conn, in both directions.)
+	if now.Sub(c.lastSentAt) >= arqPingEvery {
 		c.emit(arqPing, 0, c.sndNext, wnd, nil)
 	}
 }
@@ -660,7 +722,11 @@ func (c *arqConn) sendOut() {
 	if len(c.obuf) == 0 {
 		return
 	}
-	if err := c.send(c.obuf); err != nil {
+	c.lastSentAt = time.Now()
+	// A datagram that could not be sent (no buffer space, a route change, a
+	// firewall hiccup) is a lost packet like any other and is sent again. Only
+	// a closed socket is final.
+	if err := c.send(c.obuf); err != nil && errors.Is(err, net.ErrClosed) {
 		c.failLocked(err)
 	}
 	c.obuf = c.obuf[:0]
@@ -673,28 +739,34 @@ func (c *arqConn) emit(cmd, flags byte, seq uint32, wnd uint16, payload []byte) 
 
 // ---- close & net.Conn plumbing ----
 
-// Close shuts the stream down gracefully: it waits (up to a short linger) for
-// our already-queued data to be acknowledged, so the RST we send to release the
-// peer's state can never overtake unsent data and truncate the peer's read.
+// Close returns at once and lets the queue drain in the background, as a TCP
+// socket does: what was written is still delivered (resent, paced) for as long
+// as the peer keeps acknowledging, and then a RST releases the peer's state.
+// It used to wait at most 5 seconds and drop the rest, which cut off the end
+// of downloads to visitors on slow lines. Without a CloseWrite before it, the
+// peer reads what was sent and then an error, not a normal end.
 func (c *arqConn) Close() error {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	if c.closed {
+	if c.closed || c.closing {
 		return nil
 	}
-	deadline := time.Now().Add(5 * time.Second)
-	for (len(c.sndBuf) > 0 || len(c.sndQueue) > 0) && !c.closed {
-		if time.Now().After(deadline) {
-			break
-		}
-		c.arm(&c.wrTmr, deadline)
-		c.rc.Wait()
+	c.closing = true
+	c.rStream = nil
+	c.lastProgress = time.Now()
+	c.rc.Broadcast()
+	if c.pending() == 0 {
+		c.reset(errARQClosed)
 	}
-	for i := 0; i < 3; i++ { // best-effort: release peer state promptly
+	return nil
+}
+
+// reset tells the peer (best effort) and ends the conn now.
+func (c *arqConn) reset(err error) {
+	for i := 0; i < 3; i++ {
 		c.emitRST()
 	}
-	c.failLocked(errARQClosed)
-	return nil
+	c.failLocked(err)
 }
 
 func (c *arqConn) emitRST() {
@@ -763,5 +835,6 @@ func (timeoutErr) Temporary() bool { return true }
 
 var errARQClosed = errors.New("arq: connection closed")
 var errPeerReset = errors.New("arq: connection reset by peer")
+var errPeerSilent = errors.New("arq: no answer from the peer")
 
 var _ net.Conn = (*arqConn)(nil)

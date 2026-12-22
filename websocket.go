@@ -126,12 +126,20 @@ func (w *wsConn) Read(p []byte) (int, error) {
 		}
 	}
 	w.remaining -= uint64(n)
+	if err == io.EOF {
+		err = io.ErrUnexpectedEOF // cut in the middle of a frame
+	}
 	return n, err
 }
 
 func (w *wsConn) nextFrame() error {
 	var h [2]byte
 	if _, err := io.ReadFull(w.br, h[:]); err != nil {
+		if err == io.EOF {
+			// A finished peer sends a close frame first (CloseWrite). Without
+			// one the connection was lost, not finished.
+			err = io.ErrUnexpectedEOF
+		}
 		return err
 	}
 	op := h[0] & 0x0f

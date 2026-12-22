@@ -54,6 +54,28 @@ type Session struct {
 
 	pingAt atomic.Int64 // unix nanos of the ping awaiting its pong (0 = none)
 	rtt    atomic.Int64 // smallest round trip seen, nanos (0 = not measured yet)
+
+	// unix nanos of the oldest ping sent since anything last arrived (0 = none)
+	askedAt atomic.Int64
+}
+
+// A session is pinged at least this often, and one that has not answered for
+// sessionSuspect gets no new streams while another session does answer. It is
+// closed only after three heartbeats, since a stalled path often recovers and
+// closing it would drop every user on it.
+const (
+	sessionPing    = 5 * time.Second
+	sessionSuspect = 3 * time.Second
+)
+
+// silentFor is how long the oldest unanswered ping has been waiting; any frame
+// from the peer counts as an answer.
+func (s *Session) silentFor() time.Duration {
+	at := s.askedAt.Load()
+	if at == 0 {
+		return 0
+	}
+	return time.Since(time.Unix(0, at))
 }
 
 // NewSession is a session whose stream windows stay at `window`.
@@ -88,7 +110,9 @@ func NewSessionTuned(c net.Conn, frameSize, window, maxWindow int, heartbeat tim
 
 // ping sends a PING and notes when, so the PONG gives a round-trip sample.
 func (s *Session) ping() {
-	s.pingAt.Store(time.Now().UnixNano())
+	now := time.Now().UnixNano()
+	s.pingAt.Store(now)
+	s.askedAt.CompareAndSwap(0, now)
 	s.writeFrame(cmdPING, 0, nil)
 }
 
@@ -98,13 +122,13 @@ var framePool = sync.Pool{New: func() any { b := make([]byte, frameHeader+0xffff
 func (s *Session) Close() error {
 	s.closeOnce.Do(func() {
 		close(s.closed)
-		s.conn.Close()
 		s.mu.Lock()
 		for _, st := range s.streams {
 			st.abort()
 		}
 		s.streams = map[uint32]*Stream{}
 		s.mu.Unlock()
+		s.conn.Close()
 	})
 	return nil
 }
@@ -178,7 +202,7 @@ func (s *Session) Accept() (*Stream, error) {
 
 func (s *Session) keepalive(every time.Duration) {
 	go s.ping() // a first round-trip sample right away, for the window tuning
-	t := time.NewTicker(every)
+	t := time.NewTicker(min(every, sessionPing))
 	defer t.Stop()
 	for {
 		select {
@@ -210,6 +234,7 @@ func (s *Session) recvLoop() {
 			return
 		}
 		s.lastRecv.Store(time.Now().UnixNano())
+		s.askedAt.Store(0)
 		cmd := hdr[0]
 		id := binary.BigEndian.Uint32(hdr[1:])
 		n := int(binary.BigEndian.Uint16(hdr[5:]))
@@ -344,8 +369,7 @@ func (st *Stream) remoteFin() {
 
 func (st *Stream) abort() {
 	st.mu.Lock()
-	st.reset = true
-	st.rbuf = nil
+	st.reset = true // Read hands out what already arrived, then the error
 	st.mu.Unlock()
 	st.cond.Broadcast()
 }
@@ -362,7 +386,7 @@ func (st *Stream) Read(p []byte) (int, error) {
 	for len(st.rbuf) == 0 && !st.rEOF && !st.reset && !st.closed {
 		st.cond.Wait()
 	}
-	if st.reset || st.closed {
+	if st.closed || (len(st.rbuf) == 0 && st.reset && !st.rEOF) {
 		st.mu.Unlock()
 		return 0, errStreamClosed
 	}
@@ -399,8 +423,9 @@ func (st *Stream) Read(p []byte) (int, error) {
 		}
 		st.lastGrant = now
 	}
+	gone := st.reset
 	st.mu.Unlock()
-	if credit > 0 {
+	if credit > 0 && !gone {
 		st.sendCredit(credit)
 	}
 	return n, nil

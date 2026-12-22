@@ -7,6 +7,8 @@ import (
 	"fmt"
 	"log"
 	"os"
+	"os/signal"
+	"syscall"
 )
 
 const version = "0.6.0"
@@ -76,6 +78,18 @@ func main() {
 		os.Exit(1)
 	}
 
+	if cfg.Server != nil || cfg.Client != nil {
+		// systemctl stop / restart: connections cut by it must not look finished
+		sig := make(chan os.Signal, 1)
+		signal.Notify(sig, os.Interrupt, syscall.SIGTERM)
+		go func() {
+			<-sig
+			resetLivePipes()
+			if cfg.Direct == nil { // direct mode has a handler of its own, with cleanup
+				os.Exit(0)
+			}
+		}()
+	}
 	errc := make(chan error, 2)
 	if cfg.Server != nil {
 		setLogLevel(cfg.Server.LogLevel)

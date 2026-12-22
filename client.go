@@ -5,6 +5,7 @@ import (
 	"encoding/binary"
 	"io"
 	"net"
+	"sync"
 	"sync/atomic"
 	"time"
 )
@@ -82,6 +83,39 @@ func (c *Client) muxLoop(i int) {
 
 // ---- pooled mode (tcp / ws / wss) ----
 
+// controlDead is how many seconds in a row the control channel must look dead
+// before it is replaced. A short stall is left alone: reconnecting costs more.
+const controlDead = 8
+
+// watchControl returns true once the control channel's path has died, or false
+// when ctx ends first. The server can only ask for new data conns through this
+// channel, and waiting for its heartbeats to be overdue (three of them, a
+// minute) could leave visitors without a tunnel meanwhile.
+// The client sends something regularly itself, and looks whether that is
+// acknowledged (see connStalled); any server version just reads it.
+func watchControl(ctx context.Context, ctl net.Conn, beat func()) bool {
+	t := time.NewTicker(time.Second)
+	defer t.Stop()
+	bad := 0
+	for i := 1; ; i++ {
+		select {
+		case <-ctx.Done():
+			return false
+		case <-t.C:
+		}
+		if connStalled(ctl) {
+			if bad++; bad >= controlDead {
+				return true
+			}
+			continue
+		}
+		bad = 0
+		if i%int(sessionPing/time.Second) == 0 {
+			beat()
+		}
+	}
+}
+
 func (c *Client) controlLoop() {
 	for {
 		ctx, cancel := context.WithCancel(context.Background())
@@ -106,6 +140,20 @@ func (c *Client) controlLoop() {
 		for i := 0; i < c.cfg.ConnectionPool; i++ {
 			go c.dataWorker(ctx, hb, true)
 		}
+		var wmu sync.Mutex
+		beat := func() {
+			wmu.Lock()
+			defer wmu.Unlock()
+			ctl.SetWriteDeadline(time.Now().Add(10 * time.Second))
+			ctl.Write([]byte{ctlHeartbeat})
+		}
+		var stalled atomic.Bool
+		go func() {
+			if watchControl(ctx, ctl, beat) {
+				stalled.Store(true)
+				ctl.Close()
+			}
+		}()
 		b := make([]byte, 1)
 	loop:
 		for {
@@ -115,8 +163,7 @@ func (c *Client) controlLoop() {
 			}
 			switch b[0] {
 			case ctlHeartbeat:
-				ctl.SetWriteDeadline(time.Now().Add(10 * time.Second))
-				ctl.Write([]byte{ctlHeartbeat})
+				beat()
 			case ctlNeed:
 				nb := make([]byte, 2)
 				if _, err := io.ReadFull(ctl, nb); err != nil {
@@ -134,6 +181,12 @@ func (c *Client) controlLoop() {
 		cancel()
 		ctl.Close()
 		c.links.Add(-1)
+		if stalled.Load() {
+			// only this conn's path is known to be dead: a new one may work at
+			// once, and visitors have no pooled conns until then
+			logf("warn", "control channel gets no answer, reconnecting now")
+			continue
+		}
 		logf("warn", "control channel lost, reconnecting in %v", c.cfg.RetryInterval)
 		time.Sleep(c.cfg.RetryInterval)
 	}
@@ -212,7 +265,7 @@ func (c *Client) handle(t io.ReadWriteCloser, proto byte, addr, src string) {
 		dst, err := net.DialTimeout("tcp", addr, c.cfg.DialTimeout)
 		if err != nil {
 			logf("warn", "dial %s: %v", addr, err)
-			t.Close()
+			resetConn(t) // the visitor sees a failed connection, not an empty answer
 			return
 		}
 		tuneTCP(dst, &c.cfg.Common)
@@ -223,7 +276,7 @@ func (c *Client) handle(t io.ReadWriteCloser, proto byte, addr, src string) {
 				if _, err := dst.Write(hdr); err != nil {
 					logf("warn", "proxy-protocol write %s: %v", addr, err)
 					dst.Close()
-					t.Close()
+					resetConn(t)
 					return
 				}
 			}
