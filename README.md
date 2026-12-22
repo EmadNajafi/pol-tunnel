@@ -327,6 +327,7 @@ sudo ./pol -c direct-client.toml   # روی سرور دیگر
 | `mux.go` | مالتی‌پلکسر با flow control و half-close |
 | `websocket.go` | پیاده‌سازی مینیمال RFC 6455 (کلاینت و سرور) |
 | `transport.go` | listener/dialer برای tcp/ws/wss، TLS، `edge_ip` |
+| `reset.go` | پایان اتصال خراب با خطا (نه پایان عادی)، و تشخیص اتصال مرده |
 | `server.go` | سمت ایران: پورت‌ها، استخر، control، UDP |
 | `client.go` | سمت خارج: استخر/mux، اتصال به مقصد |
 | `ports.go` / `config.go` | سینتکس پورت و پارسر TOML |

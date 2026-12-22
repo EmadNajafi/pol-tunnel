@@ -9,3 +9,7 @@ func bigBuffers(c *net.UDPConn, size int) {
 	c.SetReadBuffer(size)
 	c.SetWriteBuffer(size)
 }
+
+// Not available here: no unread tail to wait for, and no early warning.
+func tcpUnsent(c *net.TCPConn) int   { return 0 }
+func tcpStalled(c *net.TCPConn) bool { return false }

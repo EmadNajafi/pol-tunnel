@@ -5,6 +5,7 @@ package main
 import (
 	"net"
 	"syscall"
+	"unsafe"
 )
 
 // Linux caps SO_RCVBUF / SO_SNDBUF at net.core.rmem_max / wmem_max, about
@@ -30,4 +31,31 @@ func bigBuffers(c *net.UDPConn, size int) {
 	if rc, err := c.SyscallConn(); err == nil {
 		rc.Control(func(fd uintptr) { forceSockBuf(int(fd), size) })
 	}
+}
+
+// tcpUnsent is how many written bytes the peer has not acknowledged yet.
+func tcpUnsent(c *net.TCPConn) int {
+	n := int32(0)
+	if rc, err := c.SyscallConn(); err == nil {
+		rc.Control(func(fd uintptr) {
+			syscall.Syscall(syscall.SYS_IOCTL, fd, syscall.TIOCOUTQ, uintptr(unsafe.Pointer(&n)))
+		})
+	}
+	return int(n)
+}
+
+// tcpStalled reports whether the kernel is retransmitting the same data over
+// and over: at least two timeouts in a row without an acknowledgement.
+func tcpStalled(c *net.TCPConn) bool {
+	var info syscall.TCPInfo
+	stalled := false
+	if rc, err := c.SyscallConn(); err == nil {
+		rc.Control(func(fd uintptr) {
+			size := uint32(unsafe.Sizeof(info))
+			_, _, errno := syscall.Syscall6(syscall.SYS_GETSOCKOPT, fd, syscall.IPPROTO_TCP, syscall.TCP_INFO,
+				uintptr(unsafe.Pointer(&info)), uintptr(unsafe.Pointer(&size)), 0)
+			stalled = errno == 0 && info.Retransmits >= 2
+		})
+	}
+	return stalled
 }

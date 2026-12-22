@@ -93,6 +93,9 @@ func (a *aeadConn) readRecord() ([]byte, error) {
 	}
 	buf := a.cbuf[:n]
 	if _, err := io.ReadFull(a.Conn, buf); err != nil {
+		if err == io.EOF {
+			err = io.ErrUnexpectedEOF // cut in the middle of a record
+		}
 		return nil, err
 	}
 	// enforce strictly increasing record counter (anti-replay / anti-reorder)

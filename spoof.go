@@ -115,8 +115,17 @@ func (e *spoofEndpoint) readLoop() {
 	for {
 		n, addr, err := e.sock.ReadFromUDP(buf)
 		if err != nil {
-			e.Close()
-			return
+			select {
+			case <-e.closed:
+				return
+			default:
+			}
+			if errors.Is(err, net.ErrClosed) {
+				e.Close()
+				return
+			}
+			time.Sleep(10 * time.Millisecond) // a passing socket error must not end the endpoint
+			continue
 		}
 		if n < spOuter {
 			continue
@@ -131,6 +140,16 @@ func (e *spoofEndpoint) readLoop() {
 			if !e.isServer {
 				e.mu.Unlock()
 				continue // client never auto-creates conns
+			}
+			if typ != spTypeOpen {
+				// Data for a conn we do not have: we restarted, or it ended. Say
+				// so (never more than we received), so the peer reconnects now
+				// instead of waiting for a timeout.
+				e.mu.Unlock()
+				if typ == spTypeARQ && len(payload) >= arqHeader && payload[0] != arqRST {
+					e.sendReset(id, addr)
+				}
+				continue
 			}
 			sc = e.newConn(id, addr)
 			e.conns[id] = sc
@@ -154,6 +173,18 @@ func (e *spoofEndpoint) readLoop() {
 			sc.arq.input(append([]byte(nil), payload...))
 		}
 	}
+}
+
+// sendReset answers a datagram for an unknown conn with a RST.
+func (e *spoofEndpoint) sendReset(id uint32, to *net.UDPAddr) {
+	if e.peerAddr != nil {
+		to = e.peerAddr
+	}
+	b := make([]byte, spOuter+arqHeader)
+	b[0] = spTypeARQ
+	binary.BigEndian.PutUint32(b[1:], id)
+	b[spOuter] = arqRST
+	e.sender.sendTo(b, to)
 }
 
 // watch removes a conn from the demux map once its arqConn closes.
@@ -236,71 +267,85 @@ func listenSpoof(cfg *ServerConfig) (TransportListener, error) {
 
 // ---- client side: a Dialer ----
 
-func newSpoofDialer(cfg *ClientConfig) Dialer {
-	var (
-		once    sync.Once
-		ep      *spoofEndpoint
-		remote  *net.UDPAddr
-		initErr error
-	)
-	start := func() {
-		// spoof is point-to-point: one server (the first of remote_addr / remote_addrs)
-		remoteAddr := cfg.allRemotes()[0]
-		remote, initErr = net.ResolveUDPAddr("udp", remoteAddr)
-		if initErr != nil {
-			return
+func newSpoofDialer(cfg *ClientConfig) Dialer { return (&spoofDialer{cfg: cfg}).dial }
+
+// spoofDialer makes conns that share one UDP socket.
+type spoofDialer struct {
+	cfg *ClientConfig
+	mu  sync.Mutex
+	cur *spoofEndpoint
+}
+
+// endpoint returns the shared socket, opening it when there is none (or the
+// last one was closed). A failure is only this attempt's: it used to be
+// remembered, so a name that did not resolve at boot, before the network was
+// up, kept the tunnel down until someone restarted it.
+func (d *spoofDialer) endpoint() (*spoofEndpoint, error) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if d.cur != nil {
+		select {
+		case <-d.cur.closed:
+		default:
+			return d.cur, nil
 		}
-		sock, err := net.ListenUDP("udp", &net.UDPAddr{Port: 0})
-		if err != nil {
-			initErr = err
-			return
-		}
-		bigBuffers(sock, 8<<20)
-		sender, err := buildSender(sock, cfg.SpoofSource, remoteAddr)
-		if err != nil {
-			sock.Close()
-			initErr = err
-			return
-		}
-		ep = newSpoofEndpoint(sock, sender, remote, false)
 	}
+	// spoof is point-to-point: one server (the first of remote_addr / remote_addrs)
+	remoteAddr := d.cfg.allRemotes()[0]
+	remote, err := net.ResolveUDPAddr("udp", remoteAddr)
+	if err != nil {
+		return nil, err
+	}
+	sock, err := net.ListenUDP("udp", &net.UDPAddr{Port: 0})
+	if err != nil {
+		return nil, err
+	}
+	bigBuffers(sock, 8<<20)
+	sender, err := buildSender(sock, d.cfg.SpoofSource, remoteAddr)
+	if err != nil {
+		sock.Close()
+		return nil, err
+	}
+	d.cur = newSpoofEndpoint(sock, sender, remote, false)
+	return d.cur, nil
+}
 
-	return func(ctx context.Context) (net.Conn, error) {
-		once.Do(start)
-		if initErr != nil {
-			return nil, initErr
-		}
-		id := rand.Uint32()
-		ep.mu.Lock()
-		if _, exists := ep.conns[id]; exists {
-			id = rand.Uint32()
-		}
-		sc := ep.newConn(id, remote)
-		ep.conns[id] = sc
-		ep.mu.Unlock()
-		ep.watch(id, sc)
+func (d *spoofDialer) dial(ctx context.Context) (net.Conn, error) {
+	ep, err := d.endpoint()
+	if err != nil {
+		return nil, err
+	}
+	remote := ep.peerAddr
+	id := rand.Uint32()
+	ep.mu.Lock()
+	if _, exists := ep.conns[id]; exists {
+		id = rand.Uint32()
+	}
+	sc := ep.newConn(id, remote)
+	ep.conns[id] = sc
+	ep.mu.Unlock()
+	ep.watch(id, sc)
 
-		// bootstrap: tell the server to create this connID, retransmitting the
-		// open until the server's first packet (the pol nonce) comes back.
-		open := make([]byte, spOuter)
-		open[0] = spTypeOpen
-		binary.BigEndian.PutUint32(open[1:], id)
-		go func() {
-			for i := 0; i < 50; i++ {
-				sc.arq.mu.Lock()
-				got := sc.arq.rcvNext > 0 || len(sc.arq.rcvBuf) > 0 || sc.arq.closed
-				sc.arq.mu.Unlock()
-				if got {
-					return
-				}
-				ep.sender.sendTo(open, remote)
-				select {
-				case <-time.After(100 * time.Millisecond):
-				case <-ep.closed:
-					return
-				}
+	// bootstrap: tell the server to create this connID, retransmitting the
+	// open until the server's first packet (the pol nonce) comes back.
+	open := make([]byte, spOuter)
+	open[0] = spTypeOpen
+	binary.BigEndian.PutUint32(open[1:], id)
+	go func() {
+		for i := 0; i < 50; i++ {
+			sc.arq.mu.Lock()
+			got := sc.arq.rcvNext > 0 || len(sc.arq.rcvBuf) > 0 || sc.arq.closed
+			sc.arq.mu.Unlock()
+			if got {
+				return
 			}
-		}()
-		return sc.arq, nil
-	}
+			ep.sender.sendTo(open, remote)
+			select {
+			case <-time.After(100 * time.Millisecond):
+			case <-ep.closed:
+				return
+			}
+		}
+	}()
+	return sc.arq, nil
 }

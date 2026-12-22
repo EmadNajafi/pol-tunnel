@@ -102,6 +102,8 @@ type directEngine struct {
 	lastInitPub   [x25519Len]byte
 	lastResp      []byte
 
+	answers   atomic.Bool // the peer acknowledges probes (v0.6.0 and later)
+	asked     int         // questions sent since the handshake (guarded by mu)
 	probeAcks chan uint32 // auto MTU: ids of acknowledged probes
 	cleanup   func()      // carrier teardown (e.g. remove the RST firewall rule)
 	closeOnce sync.Once
@@ -111,6 +113,18 @@ const (
 	directKeepalive   = 10 * time.Second // empty DATA packet when idle (also keeps NAT open)
 	directDeadAfter   = 45 * time.Second // client re-handshakes after this much silence
 	directInitRefresh = 30 * time.Second // client makes a fresh INIT (new key + timestamp)
+
+	// The client asks a quiet server for a sign of life, and when none comes it
+	// starts a new handshake next to the running session. Nothing is lost if
+	// the server was fine after all: the old keys stay in use until the new
+	// handshake completes. Without this a restarted server, which knows no
+	// keys, left the tunnel dead until directDeadAfter.
+	directAskAfter    = 3 * time.Second
+	directRehandshake = 6 * time.Second
+	// A peer older than v0.6.0 does not answer the question, and when idle is
+	// heard only every directKeepalive: allow it two missed keepalives.
+	directRehandshakeOld = 25 * time.Second
+	directAskOld         = 5 // and stop asking it after this many questions
 )
 
 func RunDirect(cfg *DirectConfig) error {
@@ -333,7 +347,19 @@ func (e *directEngine) maintain() {
 		}
 		var initMsg []byte
 		var peer *net.UDPAddr
-		if e.cfg.Role != "server" && !up {
+		silent := now.Sub(lastRecv)
+		ask := e.cfg.Role != "server" && up && silent > directAskAfter && (e.answers.Load() || e.asked < directAskOld)
+		if ask {
+			e.asked++
+		}
+		if e.cfg.Role != "server" && up && silent <= directAskAfter && e.clientEph != nil {
+			e.clientEph, e.initMsg = nil, nil // it answered: no new handshake needed
+		}
+		limit := directRehandshakeOld
+		if e.answers.Load() {
+			limit = directRehandshake
+		}
+		if e.cfg.Role != "server" && (!up || silent > limit) {
 			if e.initMsg == nil || now.Sub(e.initAt) > directInitRefresh {
 				eph, err := genEphemeral()
 				if err != nil {
@@ -350,7 +376,12 @@ func (e *directEngine) maintain() {
 
 		if initMsg != nil {
 			e.sendOn(e.paths[0], initMsg, peer)
-		} else if up {
+		}
+		if ask {
+			// a minimal MTU probe: the server acknowledges it at once
+			e.sendData([]byte{ctlMarker, ctlProbe, 0, 0, 0, 0}, 0) // id 0: not an MTU probe
+		}
+		if up {
 			for _, p := range e.paths {
 				if now.Sub(time.Unix(0, p.lastSent.Load())) >= directKeepalive {
 					e.sendData(nil, p.idx)
@@ -607,9 +638,9 @@ func (e *directEngine) handleInit(msg []byte, src *net.UDPAddr, p *directPath) {
 // path's address.
 func (e *directEngine) handleResp(msg []byte) {
 	e.mu.RLock()
-	eph, up := e.clientEph, e.up
+	eph := e.clientEph
 	e.mu.RUnlock()
-	if eph == nil || up {
+	if eph == nil {
 		return // no handshake in progress (or a duplicate RESP)
 	}
 	respPub, err := parseResp(e.cfg.Token, eph.PublicKey().Bytes(), msg)
@@ -626,11 +657,13 @@ func (e *directEngine) handleResp(msg []byte) {
 		return
 	}
 	e.mu.Lock()
-	if e.up || e.clientEph != eph {
+	if e.clientEph != eph {
 		e.mu.Unlock()
 		return
 	}
 	e.keys, e.replay = keys, &replayWindow{}
+	e.clientEph, e.initMsg = nil, nil // done: a duplicate RESP changes nothing
+	e.asked = 0
 	e.up = true
 	e.lastRecvNs.Store(time.Now().UnixNano())
 	e.mu.Unlock()

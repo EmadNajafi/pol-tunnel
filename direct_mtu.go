@@ -53,8 +53,13 @@ func (e *directEngine) handleControl(plain []byte, path int) {
 		copy(ack[2:], plain[2:ctlHdr])
 		e.sendData(ack, path)
 	case ctlProbeAck:
+		e.answers.Store(true)
+		id := binary.BigEndian.Uint32(plain[2:ctlHdr])
+		if id == 0 {
+			return // the answer to "are you there?" (see maintain), not an MTU probe
+		}
 		select {
-		case e.probeAcks <- binary.BigEndian.Uint32(plain[2:ctlHdr]):
+		case e.probeAcks <- id:
 		default:
 		}
 	}
