@@ -399,6 +399,7 @@ tunnel_stats() {
   curl -s --max-time 1 "http://127.0.0.1:$wp/stats" 2>/dev/null || true
 }
 json_num() { printf '%s' "$1" | grep -oE "\"$2\":[0-9]+" | head -1 | sed 's/.*://' || true; }
+json_list() { printf '%s' "$1" | grep -oE "\"$2\":\[[^]]*\]" | head -1 | sed 's/^[^[]*//' | tr -d '[]"' | sed 's/,/  /g' || true; }
 json_bool() { printf '%s' "$1" | grep -oE "\"$2\":(true|false)" | head -1 | sed 's/.*://' || true; }
 
 on_off() { if [ "$1" = true ]; then printf on; else printf off; fi; }
@@ -433,7 +434,8 @@ tunnel_state() {
         ST_TEXT="● running · Kharej connected"
       else
         ST_COLOR=$C_YEL; ST_TEXT="● running · waiting for Kharej"
-      fi ;;
+      fi
+      if [ -n "$(json_list "$ST_JSON" ports_down)" ]; then ST_COLOR=$C_YEL; ST_TEXT="$ST_TEXT · a port is not open"; fi ;;
     "reverse client")
       case "$(json_bool "$ST_JSON" server_connected)" in
         true) ST_TEXT="● running · connected to Iran" ;;
@@ -950,6 +952,9 @@ draw_tunnel() {
       if [ "$kind" = "direct server" ]; then kv listens "$(cfg_get "$f" bind_addr)"; else kv server "$(cfg_get "$f" remote_addr)"; fi ;;
   esac
   if [ -n "$ST_JSON" ]; then
+    if [ -n "$(json_list "$ST_JSON" ports_down)" ]; then
+      kv "not open" "${C_YEL}$(json_list "$ST_JSON" ports_down)  — probably used by another program; tried again every 5 s${C_RESET}"
+    fi
     up="$(json_num "$ST_JSON" uptime_sec)"
     kv uptime "$(fmt_dur "${up:-0}")"
     if [ -n "$(json_num "$ST_JSON" bytes_in)" ]; then

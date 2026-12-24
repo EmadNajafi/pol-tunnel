@@ -496,3 +496,170 @@ func TestUDPNewVisitorDoesNotBlockOthers(t *testing.T) {
 		t.Errorf("the first visitor's packets stopped for %v", gap)
 	}
 }
+
+// ---- ports, UDP sessions, sockets ----
+
+func testServer(t *testing.T, ports string, edit func(*ServerConfig)) (*Server, string) {
+	t.Helper()
+	setLogLevel("error")
+	t.Cleanup(func() { setLogLevel("info") })
+	tunnel := fmt.Sprintf("127.0.0.1:%d", freePort(t))
+	cfg := &ServerConfig{Common: defaultCommon(), BindAddr: tunnel, Ports: []string{ports}}
+	cfg.Transport, cfg.Token = "tcpmux", "port-test-token"
+	if edit != nil {
+		edit(cfg)
+	}
+	s, err := NewServer(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return s, tunnel
+}
+
+// A public port held by another program must not take the tunnel's other ports
+// down, and it opens once the other program lets go.
+func TestBusyPortDoesNotStopTheTunnel(t *testing.T) {
+	portRetry = 200 * time.Millisecond
+	defer func() { portRetry = 5 * time.Second }()
+	hold, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	busy, good := hold.Addr().String(), fmt.Sprintf("127.0.0.1:%d", freePort(t))
+	s, _ := testServer(t, busy+"=127.0.0.1:1", nil)
+	pm, _ := ParsePorts([]string{busy + "=127.0.0.1:1", good + "=127.0.0.1:1"})
+	s.ports = pm
+	failed := make(chan error, 1)
+	go func() { failed <- s.Run() }()
+	open := func(addr string) bool {
+		c, err := net.DialTimeout("tcp", addr, time.Second)
+		if err == nil {
+			c.Close()
+		}
+		return err == nil
+	}
+	time.Sleep(300 * time.Millisecond)
+	select {
+	case err := <-failed:
+		t.Fatalf("the tunnel stopped: %v", err)
+	default:
+	}
+	if !open(good) {
+		t.Error("the free port is not open")
+	}
+	if d := s.portsDown(); len(d) != 1 || d[0] != busy+"/tcp" {
+		t.Errorf("ports down: %v, want %s/tcp", d, busy)
+	}
+	hold.Close()
+	for i := 0; i < 50 && len(s.portsDown()) > 0; i++ {
+		time.Sleep(50 * time.Millisecond)
+	}
+	if len(s.portsDown()) > 0 || !open(busy) {
+		t.Error("the port did not open after it was released")
+	}
+}
+
+// Traffic in one direction only keeps a UDP session alive, and an idle one is
+// still dropped.
+func TestOneWayUDPKeepsItsSession(t *testing.T) {
+	public := fmt.Sprintf("127.0.0.1:%d", freePort(t))
+	svc, err := net.ListenPacket("udp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer svc.Close()
+	s, tunnel := testServer(t, public+"="+svc.LocalAddr().String(), func(c *ServerConfig) {
+		c.AcceptUDP, c.UDPIdle = true, time.Second
+	})
+	go s.Run()
+	cc := &ClientConfig{Common: s.cfg.Common, RemoteAddr: tunnel, ConnectionPool: 1, RetryInterval: 100 * time.Millisecond}
+	go NewClient(cc).Run()
+	for i := 0; i < 100 && s.pickSession() == nil; i++ {
+		time.Sleep(50 * time.Millisecond)
+	}
+	buf := make([]byte, 100)
+
+	up, _ := net.Dial("udp", public)
+	defer up.Close()
+	from := map[string]bool{}
+	for t0 := time.Now(); time.Since(t0) < 3500*time.Millisecond; time.Sleep(100 * time.Millisecond) {
+		up.Write([]byte("only sending"))
+		svc.SetReadDeadline(time.Now().Add(time.Second))
+		_, a, err := svc.ReadFrom(buf)
+		if err != nil {
+			t.Fatal(err)
+		}
+		from[a.String()] = true
+	}
+	if len(from) != 1 {
+		t.Errorf("a visitor that only sends got %d sessions, want 1", len(from))
+	}
+
+	down, _ := net.Dial("udp", public)
+	defer down.Close()
+	down.Write([]byte("hello"))
+	var peer net.Addr
+	for peer == nil || from[peer.String()] {
+		svc.SetReadDeadline(time.Now().Add(2 * time.Second))
+		if _, peer, err = svc.ReadFrom(buf); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for t0 := time.Now(); time.Since(t0) < 3500*time.Millisecond; time.Sleep(100 * time.Millisecond) {
+		svc.WriteTo([]byte("only receiving"), peer)
+		down.SetReadDeadline(time.Now().Add(time.Second))
+		if _, err := down.Read(buf); err != nil {
+			t.Fatalf("cut off after %v: %v", time.Since(t0).Round(100*time.Millisecond), err)
+		}
+	}
+	time.Sleep(3 * time.Second)
+	for _, st := range s.stats.snapshot() {
+		if st.Active != 0 {
+			t.Errorf("%s: %d sessions left after the idle limit", st.Name, st.Active)
+		}
+	}
+}
+
+// failingListener fails its first Accepts the way a process out of file
+// descriptors does.
+type failingListener struct {
+	net.Listener
+	left atomic.Int32
+}
+
+func (l *failingListener) Accept() (net.Conn, error) {
+	if l.left.Add(-1) >= 0 {
+		return nil, errors.New("accept4: too many open files")
+	}
+	return l.Listener.Accept()
+}
+
+func TestAcceptErrorDoesNotEndTheTunnel(t *testing.T) {
+	s, _ := testServer(t, fmt.Sprintf("127.0.0.1:%d", freePort(t)), nil)
+	raw, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	ln := &failingListener{Listener: raw}
+	ln.left.Store(1)
+	done := make(chan error, 1)
+	go func() { done <- s.acceptTunnel(ln) }()
+	c, err := net.Dial("tcp", raw.Addr().String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Close()
+	c.SetReadDeadline(time.Now().Add(5 * time.Second))
+	if _, err := io.ReadFull(c, make([]byte, 4)); err != nil { // the server speaks first
+		t.Fatalf("no handshake after a failed accept: %v", err)
+	}
+	raw.Close()
+	select {
+	case err := <-done:
+		if !errors.Is(err, net.ErrClosed) {
+			t.Errorf("ended with %v", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Error("still running after its listener was closed")
+	}
+}

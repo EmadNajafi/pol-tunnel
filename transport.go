@@ -13,6 +13,7 @@ import (
 	"net"
 	"net/http"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"time"
 )
@@ -26,6 +27,26 @@ func tuneTCP(c net.Conn, cm *Common) {
 		}
 	}
 }
+
+// tuneTunnel prepares a socket between the two servers. On top of tuneTCP it
+// asks for BBR: the usual default (cubic) halves its speed at every lost
+// packet, so a long route that loses even 0.3% carries a few Mbit/s, whatever
+// its capacity. Only the tunnel's own sockets are changed, not the system's
+// setting and not the visitors' connections.
+func tuneTunnel(c net.Conn, cm *Common) {
+	tuneTCP(c, cm)
+	tc, ok := c.(*net.TCPConn)
+	if !ok || cm.Congestion == "" || cm.Congestion == "system" {
+		return
+	}
+	if err := setCongestion(tc, cm.Congestion); err != nil {
+		congestionWarn.Do(func() {
+			logf("warn", "congestion control %q is not available here (%v), using the system's", cm.Congestion, err)
+		})
+	}
+}
+
+var congestionWarn sync.Once
 
 // ---- server side ----
 
@@ -42,7 +63,7 @@ type tcpListener struct {
 func (l *tcpListener) Accept() (net.Conn, error) {
 	c, err := l.Listener.Accept()
 	if err == nil {
-		tuneTCP(c, l.cm)
+		tuneTunnel(c, l.cm)
 	}
 	return c, err
 }
@@ -80,7 +101,7 @@ type tuningListener struct {
 func (l tuningListener) Accept() (net.Conn, error) {
 	c, err := l.Listener.Accept()
 	if err == nil {
-		tuneTCP(c, l.cm)
+		tuneTunnel(c, l.cm)
 	}
 	return c, err
 }
@@ -198,7 +219,7 @@ func dialOne(ctx context.Context, cm *Common, remote, edgeIP string) (net.Conn, 
 	if err != nil {
 		return nil, err
 	}
-	tuneTCP(c, cm)
+	tuneTunnel(c, cm)
 	t := cm.Transport
 	if t == "tcp" || t == "tcpmux" {
 		return c, nil

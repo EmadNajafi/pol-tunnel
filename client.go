@@ -3,8 +3,10 @@ package main
 import (
 	"context"
 	"encoding/binary"
+	"errors"
 	"io"
 	"net"
+	"os"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -300,16 +302,25 @@ func (c *Client) handleUDP(t io.ReadWriteCloser, addr string) {
 	st.Active.Add(1)
 	st.Total.Add(1)
 	defer st.Active.Add(-1)
+	// Traffic in either direction keeps the session: a visitor that only sends
+	// (or a service that only sends) used to be cut off in the middle.
+	var last atomic.Int64
+	last.Store(time.Now().UnixNano())
 	go func() { // service -> tunnel
 		buf := make([]byte, 65535)
 		for {
-			uc.SetReadDeadline(time.Now().Add(c.cfg.UDPIdle))
+			until := time.Unix(0, last.Load()).Add(c.cfg.UDPIdle)
+			uc.SetReadDeadline(until)
 			n, err := uc.Read(buf)
+			if errors.Is(err, os.ErrDeadlineExceeded) && time.Unix(0, last.Load()).Add(c.cfg.UDPIdle).After(until) {
+				continue // the visitor sent something meanwhile
+			}
 			if err != nil || writeDatagram(t, buf[:n]) != nil {
 				t.Close()
 				uc.Close()
 				return
 			}
+			last.Store(time.Now().UnixNano())
 			st.BytesOut.Add(int64(n))
 		}
 	}()
@@ -319,6 +330,7 @@ func (c *Client) handleUDP(t io.ReadWriteCloser, addr string) {
 		if err != nil {
 			break
 		}
+		last.Store(time.Now().UnixNano())
 		st.BytesIn.Add(int64(n))
 		uc.Write(buf[:n])
 	}

@@ -37,6 +37,7 @@ type Common struct {
 	DialTimeout  time.Duration
 	UDPIdle      time.Duration
 	Encryption   bool   // wrap the transport in AES-256-GCM after an X25519 handshake
+	Congestion   string // TCP congestion control of the tunnel's sockets; "system" leaves it alone
 	Performance  string // balance (default), turbo, aggressive or throughput: see performance.go
 }
 
@@ -85,6 +86,7 @@ func defaultCommon() Common {
 		ChannelSize:  2048,
 		DialTimeout:  10 * time.Second,
 		UDPIdle:      60 * time.Second,
+		Congestion:   "bbr",
 	}
 }
 
@@ -280,6 +282,7 @@ func loadCommon(s section) Common {
 	c.DialTimeout = s.secs("dial_timeout", c.DialTimeout)
 	c.UDPIdle = s.secs("udp_idle_timeout", c.UDPIdle)
 	c.Encryption = s.boolean("encryption", false)
+	c.Congestion = strings.ToLower(s.str("congestion", c.Congestion))
 	if c.MuxFrameSize < 1024 || c.MuxFrameSize > 65535 {
 		c.MuxFrameSize = 32 * 1024
 	}
@@ -324,7 +327,7 @@ var commonKeys = map[string]string{
 	"transport": kStr, "token": kStr, "keepalive_period": kInt, "nodelay": kBool, "heartbeat": kInt,
 	"mux_framesize": kInt, "mux_window": kInt, "mux_max_window": kInt, "web_port": kInt, "log_level": kStr, "path": kStr,
 	"tls_cert": kStr, "tls_key": kStr, "tls_sni": kStr, "tls_insecure": kBool, "channel_size": kInt,
-	"dial_timeout": kInt, "udp_idle_timeout": kInt, "encryption": kBool, "performance": kStr,
+	"dial_timeout": kInt, "udp_idle_timeout": kInt, "encryption": kBool, "performance": kStr, "congestion": kStr,
 }
 
 var sectionKeys = map[string]map[string]string{
