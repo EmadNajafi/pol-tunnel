@@ -50,6 +50,14 @@ type DirectConfig struct {
 	Paths       int    // number of sockets on consecutive ports (multipath); 1 = single socket
 	AutoMTU     bool   // measure the route and set the interface MTU (needs a peer that answers probes)
 	LogLevel    string // debug, info (default), warn or error
+
+	Ports      []DirectPort // public ports of this server, forwarded through the tunnel
+	TCP, UDP   bool         // what is forwarded on them
+	Congestion string       // TCP congestion control of connections to the peer; "system" leaves it alone
+	MSSClamp   int          // TCP segment size limit: 0 = from the MTU, -1 = off
+	FECData    int          // lost-packet recovery: packets per group (0 = as the peer is set)
+	FECParity  int          // and recovery packets per group
+	WebPort    int          // status panel on 127.0.0.1
 }
 
 const (
@@ -89,6 +97,13 @@ type directEngine struct {
 	up         bool
 	lastRecvNs atomic.Int64 // unix nanos of the last authenticated DATA (incl. keepalives)
 	mtu        int          // current interface MTU
+	routeSize  int          // largest datagram the route is taken to carry
+	fecRoom    bool         // the MTU leaves room for the recovery packets' header
+	mtuMu      sync.Mutex   // one MTU change at a time
+
+	tunIn, tunOut atomic.Int64 // bytes of packets from and to the interface
+	rebuilt       atomic.Int64 // lost packets that were rebuilt
+	fecPath       atomic.Uint32
 
 	// client
 	clientEph *ecdh.PrivateKey
@@ -160,12 +175,35 @@ func RunDirect(cfg *DirectConfig) error {
 	}
 	e.cleanup = cleanup
 	defer e.close()
+	if cfg.Congestion != "" && cfg.Congestion != "system" {
+		if err := tun.setCongestion(cfg.LocalIP, cfg.PeerIP, cfg.Congestion); err != nil {
+			logf("warn", "direct: congestion control %q is not available here, using the system's: %v", cfg.Congestion, err)
+		}
+	}
+	if e.ownFEC().on() {
+		e.reserveFEC()
+	}
+	stats := NewStats()
+	fwd := newDirectForwarder(cfg.PeerIP, e.peerAlive, stats)
+	stats.Info = func() map[string]any {
+		m := e.info()
+		m["ports_down"] = fwd.portsDown()
+		return m
+	}
+	stats.Serve(cfg.WebPort)
+	fwd.start(cfg.Ports, cfg.TCP, cfg.UDP)
 	// A systemctl stop (SIGTERM) must still run cleanup, e.g. remove the RST
 	// firewall rule the pck/sni carriers add; otherwise it would leak.
 	sig := make(chan os.Signal, 1)
 	signal.Notify(sig, os.Interrupt, syscall.SIGTERM)
 	go func() {
 		<-sig
+		if len(cfg.Ports) > 0 {
+			// users' connections must not look finished; the resets towards
+			// the services still have to go through the tunnel
+			resetLivePipes()
+			time.Sleep(100 * time.Millisecond)
+		}
 		e.close()
 		os.Exit(0)
 	}()
@@ -233,6 +271,7 @@ func newDirectEngine(cfg *DirectConfig, dev l3Device, paths []*directPath, peers
 		paths:     paths,
 		peers:     peers,
 		mtu:       cfg.MTU,
+		routeSize: cfg.MTU + directOverhead,
 		seenInit:  map[[x25519Len]byte]time.Time{},
 		probeAcks: make(chan uint32, 16),
 	}
@@ -316,8 +355,17 @@ var directPktPool = sync.Pool{New: func() any { b := make([]byte, 0, 2048); retu
 // sendData seals p (empty p = keepalive) with the active keys and sends it on
 // the given path.
 func (e *directEngine) sendData(p []byte, path int) {
+	e.sendWith(nil, p, path, false)
+}
+
+// sendWith is sendData under the keys of a given session (nil = the active
+// one). protect: a packet of the interface, which lost-packet recovery covers.
+func (e *directEngine) sendWith(k *directKeys, p []byte, path int, protect bool) {
 	e.mu.RLock()
-	k, up := e.keys, e.up
+	up := e.up
+	if k == nil {
+		k = e.keys
+	}
 	dst, pi := e.targetLocked(path)
 	e.mu.RUnlock()
 	if !up || k == nil || dst == nil {
@@ -328,6 +376,11 @@ func (e *directEngine) sendData(p []byte, path int) {
 	bp := directPktPool.Get().(*[]byte)
 	pkt := k.send.sealAppend(append((*bp)[:0], dirDATA), p)
 	e.sendOn(e.paths[pi], pkt, dst)
+	if protect {
+		if enc := k.enc.Load(); enc != nil {
+			enc.add(packetCounter(pkt[1:]), p)
+		}
+	}
 	*bp = pkt[:0]
 	directPktPool.Put(bp)
 }
@@ -382,6 +435,7 @@ func (e *directEngine) maintain() {
 			e.sendData([]byte{ctlMarker, ctlProbe, 0, 0, 0, 0}, 0) // id 0: not an MTU probe
 		}
 		if up {
+			e.askCaps()
 			for _, p := range e.paths {
 				if now.Sub(time.Unix(0, p.lastSent.Load())) >= directKeepalive {
 					e.sendData(nil, p.idx)
@@ -401,7 +455,9 @@ func (e *directEngine) devToNet() error {
 			logf("error", "direct: tun read: %v", err)
 			return err
 		}
-		e.sendData(buf[:k], flowPath(buf[:k], n))
+		e.tunIn.Add(int64(k))
+		e.clamp(buf[:k])
+		e.sendWith(nil, buf[:k], flowPath(buf[:k], n), true)
 	}
 }
 
@@ -448,8 +504,11 @@ func flowPath(pkt []byte, n int) int {
 	return int(h % uint32(n))
 }
 
-// openData authenticates a DATA packet against keys k and replay window rw.
-// openData authenticates and decrypts into dst[:0] (nil = allocate).
+// packetCounter is the sender's counter in the nonce of a sealed packet.
+func packetCounter(sealed []byte) uint64 { return binary.BigEndian.Uint64(sealed[4:gcmNonce]) }
+
+// openData authenticates a DATA packet against keys k and replay window rw and
+// decrypts it into dst[:0] (nil = allocate).
 func openData(k *directKeys, rw *replayWindow, sealed, dst []byte) ([]byte, bool) {
 	if k == nil {
 		return nil, false
@@ -459,7 +518,7 @@ func openData(k *directKeys, rw *replayWindow, sealed, dst []byte) ([]byte, bool
 		return nil, false
 	}
 	// the counter lives in the authenticated nonce (sealed[4:12]); drop replays
-	ctr := binary.BigEndian.Uint64(sealed[4:gcmNonce])
+	ctr := packetCounter(sealed)
 	if rw != nil && !rw.check(ctr) {
 		logf("debug", "direct: dropped replayed/old packet %d", ctr)
 		return nil, false
@@ -491,8 +550,8 @@ func (e *directEngine) readLoop(p *directPath) error {
 			if n < directOverhead {
 				continue
 			}
-			if plain, ok := e.handleData(buf[1:n], src, p.idx); ok {
-				e.deliver(plain, p.idx)
+			if rx, ok := e.handleData(buf[1:n], src, p.idx); ok {
+				e.deliver(rx, p.idx)
 			}
 		}
 	}
@@ -502,17 +561,54 @@ func (e *directEngine) readLoop(p *directPath) error {
 // handler. An IP packet starts with version 4 or 6, never 0x00, so a leading
 // zero byte marks an in-tunnel control message (older peers that do not know
 // them hand them to the kernel, which drops them as invalid IP).
-func (e *directEngine) deliver(plain []byte, path int) {
+func (e *directEngine) deliver(rx rxPacket, path int) {
 	switch {
-	case len(plain) == 0: // keepalive
-	case plain[0] == ctlMarker:
-		e.handleControl(plain, path)
+	case len(rx.plain) == 0: // keepalive
+	case rx.plain[0] == ctlMarker:
+		e.handleControl(rx, path)
 	default:
-		e.dev.Write(plain)
+		more := rx.keys.dec.data(rx.ctr, rx.plain) // before clamp changes it
+		e.toDevice(rx.plain)
+		e.deliverRebuilt(rx, more)
 	}
 }
 
-func (e *directEngine) handleData(sealed []byte, src *net.UDPAddr, path int) ([]byte, bool) {
+func (e *directEngine) toDevice(pkt []byte) {
+	e.clamp(pkt)
+	e.tunOut.Add(int64(len(pkt)))
+	e.dev.Write(pkt)
+}
+
+// deliverRebuilt hands over packets that were lost on the way and rebuilt from
+// recovery packets, each at most once: the original may only have been late.
+func (e *directEngine) deliverRebuilt(rx rxPacket, ps []fecPacket) {
+	for _, p := range ps {
+		if rx.replay.check(p.ctr) {
+			e.rebuilt.Add(1)
+			e.toDevice(p.b)
+		}
+	}
+}
+
+// clamp lowers the TCP segment size named in a SYN to what the tunnel carries.
+func (e *directEngine) clamp(pkt []byte) {
+	if e.cfg.MSSClamp < 0 {
+		return
+	}
+	if l4, _ := synPart(pkt); l4 != nil {
+		clampMSS(pkt, e.currentMTU(), e.cfg.MSSClamp)
+	}
+}
+
+// rxPacket is an authenticated packet and the session it belongs to.
+type rxPacket struct {
+	plain  []byte
+	ctr    uint64
+	keys   *directKeys
+	replay *replayWindow
+}
+
+func (e *directEngine) handleData(sealed []byte, src *net.UDPAddr, path int) (rxPacket, bool) {
 	e.mu.RLock()
 	k, rw, pk, prw := e.keys, e.replay, e.pending, e.pendingReplay
 	var curPeer *net.UDPAddr
@@ -539,7 +635,7 @@ func (e *directEngine) handleData(sealed []byte, src *net.UDPAddr, path int) ([]
 	}
 	if !ok {
 		logf("debug", "direct: dropped unauthenticated packet from %v", src)
-		return nil, false
+		return rxPacket{}, false
 	}
 	e.lastRecvNs.Store(time.Now().UnixNano())
 
@@ -555,8 +651,12 @@ func (e *directEngine) handleData(sealed []byte, src *net.UDPAddr, path int) ([]
 		}
 		moved = curPeer == nil || curPeer.Port != src.Port || !curPeer.IP.Equal(wantIP)
 	}
+	rx := rxPacket{plain, packetCounter(sealed), k, rw}
+	if promoted {
+		rx.keys, rx.replay = pk, prw
+	}
 	if !promoted && !moved {
-		return plain, true
+		return rx, true
 	}
 	e.mu.Lock()
 	if promoted && e.pending == pk {
@@ -574,7 +674,7 @@ func (e *directEngine) handleData(sealed []byte, src *net.UDPAddr, path int) ([]
 		e.peers[path] = e.replyAddr(src)
 	}
 	e.mu.Unlock()
-	return plain, true
+	return rx, true
 }
 
 // server side: got an INIT, answer RESP and stage the new keys (responder).

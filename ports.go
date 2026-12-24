@@ -3,8 +3,11 @@ package main
 import (
 	"fmt"
 	"net"
+	"sort"
 	"strconv"
 	"strings"
+	"sync"
+	"time"
 )
 
 // PortMap is one listener on the server and the address the client should dial.
@@ -32,7 +35,7 @@ func ParsePorts(entries []string) ([]PortMap, error) {
 		if e == "" {
 			continue
 		}
-		maps, err := parsePortEntry(e)
+		maps, err := parsePortEntry(e, "127.0.0.1")
 		if err != nil {
 			return nil, fmt.Errorf("ports entry %q: %v", raw, err)
 		}
@@ -47,7 +50,8 @@ func ParsePorts(entries []string) ([]PortMap, error) {
 	return out, nil
 }
 
-func parsePortEntry(e string) ([]PortMap, error) {
+// parsePortEntry reads one entry; a target without an address is on defHost.
+func parsePortEntry(e, defHost string) ([]PortMap, error) {
 	var lhs, rhs string
 	if i := strings.Index(e, "="); i >= 0 {
 		lhs, rhs = e[:i], e[i+1:]
@@ -63,7 +67,7 @@ func parsePortEntry(e string) ([]PortMap, error) {
 		return nil, err
 	}
 
-	targetHost, targetPort := "127.0.0.1", 0 // 0 means "same as listen port"
+	targetHost, targetPort := defHost, 0 // 0 means "same as listen port"
 	if rhs != "" {
 		if p, err := strconv.Atoi(rhs); err == nil {
 			targetPort = p
@@ -135,4 +139,55 @@ func parseRange(s string) (int, int, error) {
 		return 0, 0, fmt.Errorf("port range larger than %d", maxRange)
 	}
 	return lo, hi, nil
+}
+
+// portRetry is how often a public port that could not be opened is tried again.
+var portRetry = 5 * time.Second
+
+// portKeeper opens public ports and remembers the ones that are not open yet.
+type portKeeper struct {
+	downMu sync.Mutex
+	down   map[string]bool
+}
+
+// keepOpen opens a public port, and keeps trying when it cannot (usually
+// because another program holds it). One such port used to stop the whole
+// tunnel, and every other port with it.
+func (k *portKeeper) keepOpen(listen, proto string, open func() error) {
+	err := open()
+	if err == nil {
+		return
+	}
+	name := listen + "/" + proto
+	logf("error", "port %s cannot be opened: %v — the other ports work; trying again every %v", name, err, portRetry)
+	k.downMu.Lock()
+	if k.down == nil {
+		k.down = map[string]bool{}
+	}
+	k.down[name] = true
+	k.downMu.Unlock()
+	go func() {
+		for {
+			time.Sleep(portRetry)
+			if open() == nil {
+				break
+			}
+		}
+		k.downMu.Lock()
+		delete(k.down, name)
+		k.downMu.Unlock()
+		logf("info", "port %s is open now", name)
+	}()
+}
+
+// portsDown lists the public ports that are not open right now.
+func (k *portKeeper) portsDown() []string {
+	k.downMu.Lock()
+	defer k.downMu.Unlock()
+	out := make([]string, 0, len(k.down))
+	for name := range k.down {
+		out = append(out, name)
+	}
+	sort.Strings(out)
+	return out
 }

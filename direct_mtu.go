@@ -42,7 +42,8 @@ var (
 	directProbeTries   = 3
 )
 
-func (e *directEngine) handleControl(plain []byte, path int) {
+func (e *directEngine) handleControl(rx rxPacket, path int) {
+	plain := rx.plain
 	if len(plain) < ctlHdr {
 		return
 	}
@@ -52,6 +53,10 @@ func (e *directEngine) handleControl(plain []byte, path int) {
 		ack[0], ack[1] = ctlMarker, ctlProbeAck
 		copy(ack[2:], plain[2:ctlHdr])
 		e.sendData(ack, path)
+	case ctlCaps:
+		e.handleCaps(rx, path)
+	case ctlFEC:
+		e.deliverRebuilt(rx, rx.keys.dec.parity(plain))
 	case ctlProbeAck:
 		e.answers.Store(true)
 		id := binary.BigEndian.Uint32(plain[2:ctlHdr])
@@ -136,6 +141,12 @@ func (e *directEngine) currentMTU() int {
 	return e.mtu
 }
 
+func (e *directEngine) currentRoute() int {
+	e.mu.RLock()
+	defer e.mu.RUnlock()
+	return e.routeSize
+}
+
 // autoMTULoop measures once the tunnel is up, then every directMTUInterval.
 func (e *directEngine) autoMTULoop() {
 	for {
@@ -143,7 +154,7 @@ func (e *directEngine) autoMTULoop() {
 			time.Sleep(time.Second)
 		}
 		best := e.measureMTU()
-		if best != 0 && best-directOverhead < e.currentMTU() {
+		if best != 0 && best < e.currentRoute() {
 			// A lower result may only be lost probes (every size is tried a few
 			// times, but a lossy route can still lose them all): measure again
 			// and keep the larger, so loss does not shrink the MTU for no reason.
@@ -153,16 +164,14 @@ func (e *directEngine) autoMTULoop() {
 		}
 		if best == 0 {
 			logf("warn", "direct: auto MTU: the peer did not answer probes (older pol on the other side?); keeping mtu %d", e.currentMTU())
-		} else if mtu := best - directOverhead; mtu != e.currentMTU() {
-			if err := e.dev.setMTU(mtu); err != nil {
-				logf("warn", "direct: auto MTU: set mtu %d: %v", mtu, err)
-			} else {
-				e.mu.Lock()
-				old := e.mtu
-				e.mtu = mtu
-				e.mu.Unlock()
-				logf("info", "direct: auto MTU: route carries %d-byte datagrams, interface mtu %d -> %d", best, old, mtu)
+		} else {
+			if best != e.currentRoute() {
+				logf("info", "direct: auto MTU: route carries %d-byte datagrams", best)
 			}
+			e.mu.Lock()
+			e.routeSize = best
+			e.mu.Unlock()
+			e.applyMTU()
 		}
 		time.Sleep(directMTUInterval)
 	}

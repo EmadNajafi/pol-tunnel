@@ -337,7 +337,8 @@ var sectionKeys = map[string]map[string]string{
 	"direct": {"role": kStr, "bind_addr": kStr, "remote_addr": kStr, "token": kStr, "tun_name": kStr,
 		"local_ip": kStr, "peer_ip": kStr, "mtu": kInt, "carrier": kStr, "spoof_source": kStr,
 		"spoof_peer_ip": kStr, "sni_domain": kStr, "paths": kInt, "auto_mtu": kBool,
-		"log_level": kStr},
+		"log_level": kStr, "ports": kArr, "accept_udp": kBool, "port_protocol": kStr, "congestion": kStr,
+		"mss_clamp": kInt, "fec_data": kInt, "fec_parity": kInt, "web_port": kInt},
 }
 
 // checkTypes rejects a value of the wrong type and warns about a key it does
@@ -436,6 +437,21 @@ func LoadConfig(path string) (*Config, error) {
 			Paths:       sec.num("paths", 1),
 			AutoMTU:     sec.boolean("auto_mtu", true),
 			LogLevel:    sec.str("log_level", "info"),
+
+			Congestion: strings.ToLower(sec.str("congestion", "bbr")),
+			MSSClamp:   sec.num("mss_clamp", 0),
+			FECData:    sec.num("fec_data", 0),
+			FECParity:  sec.num("fec_parity", 0),
+			WebPort:    sec.num("web_port", 0),
+		}
+		if err := loadDirectPorts(d, sec); err != nil {
+			return nil, err
+		}
+		if s := (fecScheme{d.FECData, d.FECParity}); s != (fecScheme{}) && !s.valid() {
+			return nil, fmt.Errorf("direct: set both fec_data (1..%d) and fec_parity (1..%d), for example 10 and 3, or neither", fecMaxData, fecMaxParity)
+		}
+		if d.MSSClamp < -1 || d.MSSClamp > 0 && (d.MSSClamp < 500 || d.MSSClamp > 9000) {
+			return nil, fmt.Errorf("direct.mss_clamp must be 0 (automatic), -1 (off) or 500..9000")
 		}
 		switch d.Carrier {
 		case "udp", "icmp", "pck":
@@ -488,6 +504,9 @@ func LoadConfig(path string) (*Config, error) {
 			if p, err := strconv.Atoi(ps); err == nil && p+d.Paths-1 > 65535 {
 				return nil, fmt.Errorf("direct: paths = %d needs ports %d..%d, past 65535", d.Paths, p, p+d.Paths-1)
 			}
+		}
+		if err := checkDirectPorts(d); err != nil {
+			return nil, err
 		}
 		cfg.Direct = d
 	}
