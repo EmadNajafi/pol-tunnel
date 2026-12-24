@@ -364,6 +364,11 @@ v_portmap() {
   if [[ "$1" =~ ^[][0-9A-Za-z.:=-]+$ ]] && [[ "$1" =~ [0-9] ]]; then return 0; fi
   err "examples: 443   8080=80   2000-2010   443=10.0.0.5:8443"; return 1
 }
+v_direct_portmap() {
+  # as above, plus several Kharej servers behind one port: 443=A:443|B:443
+  if [[ "$1" =~ ^[][0-9A-Za-z.:=|-]+$ ]] && [[ "$1" =~ [0-9] ]]; then return 0; fi
+  err "examples: 443   8080=80   2000-2010   443=10.200.0.2:443|10.200.1.2:443"; return 1
+}
 v_paths() {
   if [[ "$1" =~ ^[0-9]+$ ]] && [ "$1" -ge 1 ] && [ "$1" -le 16 ]; then return 0; fi
   err "paths must be a number from 1 to 16"; return 1
@@ -400,6 +405,7 @@ tunnel_stats() {
 }
 json_num() { printf '%s' "$1" | grep -oE "\"$2\":[0-9]+" | head -1 | sed 's/.*://' || true; }
 json_list() { printf '%s' "$1" | grep -oE "\"$2\":\[[^]]*\]" | head -1 | sed 's/^[^[]*//' | tr -d '[]"' | sed 's/,/  /g' || true; }
+json_str() { printf '%s' "$1" | grep -oE "\"$2\":\"[^\"]*\"" | head -1 | sed 's/^[^:]*:"//; s/"$//' || true; }
 json_bool() { printf '%s' "$1" | grep -oE "\"$2\":(true|false)" | head -1 | sed 's/.*://' || true; }
 
 on_off() { if [ "$1" = true ]; then printf on; else printf off; fi; }
@@ -441,6 +447,13 @@ tunnel_state() {
         true) ST_TEXT="● running · connected to Iran" ;;
         false) ST_COLOR=$C_YEL; ST_TEXT="● running · cannot reach Iran" ;;
       esac ;;
+    direct*)
+      if [ "$(json_bool "$ST_JSON" peer_connected)" = true ]; then
+        ST_TEXT="● running · $(if [ "$(tunnel_kind "$f")" = "direct server" ]; then printf 'Kharej connected'; else printf 'connected to Iran'; fi)"
+      else
+        ST_COLOR=$C_YEL; ST_TEXT="● running · $(if [ "$(tunnel_kind "$f")" = "direct server" ]; then printf 'waiting for Kharej'; else printf 'cannot reach Iran'; fi)"
+      fi
+      if [ -n "$(json_list "$ST_JSON" ports_down)" ]; then ST_COLOR=$C_YEL; ST_TEXT="$ST_TEXT · a port is not open"; fi ;;
   esac
   return 0
 }
@@ -672,6 +685,217 @@ create_reverse_client() {
 }
 
 # write_direct <name> <role> <addr> <token> <local> <peer> <carrier> <paths> <auto_mtu> [sni] [spoof_src] [spoof_peer]
+# ---- direct tunnels: free addresses, public ports ----
+direct_tunnels() {
+  local n
+  for n in $(list_names); do
+    if [ "$(tunnel_kind "$CFGDIR/$n.toml")" = "direct ${1:-server}" ]; then printf '%s\n' "$n"; fi
+  done
+}
+
+# the first 10.200.N.x that no tunnel and no interface of this server uses:
+# every Kharej server needs a pair of addresses of its own
+next_tunnel_net() {
+  local i=0
+  while [ $i -lt 254 ]; do
+    if ! grep -qsE "^(local_ip|peer_ip) *= *\"10\\.200\\.$i\\." "$CFGDIR"/*.toml 2>/dev/null &&
+      ! ip -4 -o addr show 2>/dev/null | grep -qF " 10.200.$i."; then break; fi
+    i=$((i + 1))
+  done
+  printf '10.200.%d' "$i"
+}
+
+# next_direct_port <paths> — the first port from 3090 up whose whole range is
+# not used by another direct tunnel
+next_direct_port() {
+  local want=$1 p=3090 n b c again=1
+  while [ $again -eq 1 ]; do
+    again=0
+    for n in $(direct_tunnels server); do
+      b="$(cfg_get "$CFGDIR/$n.toml" bind_addr)"; b="${b##*:}"
+      c="$(cfg_get "$CFGDIR/$n.toml" paths)"; c="${c:-1}"
+      if [ "$p" -lt $((b + c)) ] && [ "$b" -lt $((p + want)) ]; then p=$((b + c)); again=1; fi
+    done
+  done
+  printf '%s' "$p"
+}
+
+# the entries of a tunnel's ports line, one per line
+list_ports() { cfg_get "$1" ports | tr -d '[]" ' | tr ',' '\n' | grep . || true; }
+
+toml_ports() {
+  local p first=1
+  printf 'ports = ['
+  for p in "$@"; do
+    if [ $first -eq 1 ]; then first=0; else printf ', '; fi
+    printf '"%s"' "$p"
+  done
+  echo "]"
+}
+
+# port_owner <port> — the tunnel of this server that already forwards it, and its entry
+port_owner() {
+  local n e l lo hi
+  for n in $(list_names); do
+    while read -r e; do
+      l="${e%%=*}"; if [[ "$l" != *-* ]]; then l="${l##*:}"; fi
+      lo="${l%%-*}"; hi="${l##*-}"; hi="${hi%%:*}"
+      if [[ "$lo" =~ ^[0-9]+$ && "$hi" =~ ^[0-9]+$ ]] && [ "$1" -ge "$lo" ] && [ "$1" -le "$hi" ]; then
+        printf '%s %s' "$n" "$e"; return 0
+      fi
+    done < <(list_ports "$CFGDIR/$n.toml")
+  done
+}
+
+# share_entry <entry> <its peer ip> <new peer ip> <target port on the new one>
+# — the same public port with one more Kharej server behind it
+share_entry() {
+  local lhs="${1%%=*}" rhs out="" t old
+  if [[ "$1" == *=* ]]; then rhs="${1#*=}"; else rhs="${lhs##*:}"; fi
+  IFS='|' read -ra old <<<"$rhs"
+  for t in "${old[@]}"; do
+    if [[ "$t" =~ ^[0-9]+$ ]]; then t="$2:$t"; fi
+    out+="${out:+|}$t"
+  done
+  printf '%s=%s|%s:%s' "$lhs" "$out" "$3" "$4"
+}
+
+# ask_direct_ports <this peer's ip> <tunnel being changed, or ""> — adds to
+# D_PORTS and sets D_PROTO and D_SHARE ("tunnel old-entry new-entry")
+ask_direct_ports() {
+  local pip=$1 self=$2 line own on oe tp def=1
+  D_SHARE=()
+  step "Public ports" "— what users connect to on this server (Enter = none, only the private link)"
+  hint "443          this server :443  ->  Kharej $pip:443"
+  hint "8080=80      this server :8080 ->  Kharej $pip:80"
+  hint "2000-2010    a range"
+  warn "on the Kharej server the service must listen on 0.0.0.0 or $pip — not only on 127.0.0.1"
+  while true; do
+    if [ $((${#D_PORTS[@]} + ${#D_SHARE[@]})) -eq 0 ]; then
+      read -rp "  port (Enter = none): " line || line=""
+    else
+      read -rp "  another port (Enter to finish): " line || line=""
+    fi
+    line="${line//[[:space:]]/}"
+    if [ -z "$line" ]; then break; fi
+    v_direct_portmap "$line" || continue
+    if [[ "$line" =~ ^([0-9]+)(=([0-9]+))?$ ]]; then
+      own="$(port_owner "${BASH_REMATCH[1]}")"; on="${own%% *}"; oe="${own#* }"; tp="${BASH_REMATCH[3]:-${BASH_REMATCH[1]}}"
+      if [ -n "$own" ] && [ "$on" != "$self" ]; then
+        if [ "$(tunnel_kind "$CFGDIR/$on.toml")" != "direct server" ] || [[ "${oe%%=*}" == *-* ]]; then
+          err "port ${BASH_REMATCH[1]} is already used by the tunnel '$on' — pick another"; continue
+        fi
+        if [[ "|${oe#*=}|" == *"|$pip:"* ]]; then ok "port ${BASH_REMATCH[1]} is shared with '$on' already"; continue; fi
+        if ask_yn "$(printf "  port %s already goes to the Kharej server of '%s'. Share it, so users are split between both? ('%s' restarts once) [%sY%s/n]:" "${BASH_REMATCH[1]}" "$on" "$on" "$C_CYN" "$C_RESET")" y; then
+          D_SHARE+=("$on $oe $(share_entry "$oe" "$(cfg_get "$CFGDIR/$on.toml" peer_ip)" "$pip" "$tp")")
+          ok "users of port ${BASH_REMATCH[1]} will be split between '$on' and this one"
+        fi
+        continue
+      fi
+    fi
+    D_PORTS+=("$line")
+  done
+  if [ ${#D_PORTS[@]} -gt 0 ]; then
+    step "What to forward on these ports"
+    case "$D_PROTO" in both) def=2 ;; udp) def=3 ;; esac
+    choose D_PROTO "$def" \
+      "tcp|TCP|websites, most V2Ray/Xray setups" \
+      "both|TCP and UDP|also games, calls, QUIC" \
+      "udp|UDP only|WireGuard, Hysteria" || return 1
+  fi
+}
+
+proto_label() { case "$1" in both) printf 'TCP and UDP' ;; udp) printf 'UDP only' ;; *) printf 'TCP only' ;; esac; }
+
+# set_key <file> <key> <whole new line, or "" to remove it>
+set_key() {
+  local tmp; tmp="$(mktemp "${1%/*}/.edit.XXXXXX")"
+  K="$2" L="$3" awk 'BEGIN { k = ENVIRON["K"]; l = ENVIRON["L"] }
+    $0 ~ "^" k "[ \t]*=" { if (!done && l != "") print l; done = 1; next }
+    { print }
+    END { if (!done && l != "") print l }' "$1" > "$tmp"
+  chmod 600 "$tmp"; mv -f "$tmp" "$1"
+}
+
+# apply_shares — puts the new Kharej server behind the shared ports
+apply_shares() {
+  local s on old new f e list=()
+  for s in ${D_SHARE[@]+"${D_SHARE[@]}"}; do
+    read -r on old new <<<"$s"
+    f="$CFGDIR/$on.toml"; list=()
+    while read -r e; do
+      if [ "$e" = "$old" ]; then e="$new"; fi
+      list+=("$e")
+    done < <(list_ports "$f")
+    set_key "$f" ports "$(toml_ports "${list[@]}")"
+    if systemctl restart "pol-$on.service"; then ok "port ${old%%=*} of '$on' is shared now ('$on' was restarted)"; else err "restarting '$on' failed"; fi
+  done
+}
+
+# set_direct_ports <tunnel> — the public ports of an existing direct tunnel
+set_direct_ports() {
+  local n=$1 f="$CFGDIR/$1.toml" cur bak out e how=new
+  cur="$(list_ports "$f" | tr '\n' ' ')"
+  D_PORTS=(); D_PROTO="$(cfg_get "$f" port_protocol)"
+  if [ -z "$D_PROTO" ] && [ "$(cfg_get "$f" accept_udp)" = true ]; then D_PROTO=both; fi
+  D_PROTO=${D_PROTO:-tcp}
+  section "Public ports of '$n'"
+  if [ -n "$cur" ]; then
+    kv now "$cur ($(proto_label "$D_PROTO"))"
+    choose how 1 \
+      "add|Add|keep these and add more" \
+      "new|Replace|enter a new list" || return 1
+    if [ "$how" = add ]; then while read -r e; do D_PORTS+=("$e"); done < <(list_ports "$f"); fi
+  fi
+  ask_direct_ports "$(cfg_get "$f" peer_ip)" "$n" || return 1
+  if ! ask_yn "$(printf '\n  use these ports: %s? [%sY%s/n]:' "${D_PORTS[*]:-none}" "$C_CYN" "$C_RESET")" y; then warn "nothing was changed"; return 0; fi
+  bak="$(mktemp "$CFGDIR/.$n.XXXXXX")"; cp "$f" "$bak"
+  if [ ${#D_PORTS[@]} -gt 0 ]; then
+    set_key "$f" ports "$(toml_ports "${D_PORTS[@]}")"; set_key "$f" port_protocol "port_protocol = \"$D_PROTO\""
+  else
+    set_key "$f" ports ""; set_key "$f" port_protocol ""
+  fi
+  set_key "$f" accept_udp ""
+  if [ -z "$(cfg_get "$f" web_port)" ]; then set_key "$f" web_port "web_port = $(next_web_port)"; fi
+  if ! out="$("$BIN" -check -c "$f" 2>&1)"; then
+    mv -f "$bak" "$f"; err "not changed: ${out#config: }"; return 1
+  fi
+  rm -f "$bak"
+  systemctl restart "pol-$n.service"
+  apply_shares
+  ok "'$n' was restarted with the new ports"
+}
+
+# note_shared <peer ip of a deleted tunnel> — other tunnels that still send users to it
+note_shared() {
+  local n
+  if [ -z "$1" ]; then return 0; fi
+  for n in $(direct_tunnels server); do
+    if list_ports "$CFGDIR/$n.toml" | grep -qF "$1:"; then
+      warn "the tunnel '$n' still shares a port with the deleted one — open '$n' and use Public ports to enter its list again"
+      pause
+    fi
+  done
+}
+
+# set_fec <tunnel> — lost-packet recovery on or off; the other server follows
+set_fec() {
+  local n=$1 f="$CFGDIR/$1.toml" how
+  section "Lost-packet recovery of '$n'"
+  hint "for games and calls on a route that loses packets; downloads get slower, since extra packets are sent all the time"
+  choose how 1 \
+    "0 0|Off|no extra traffic — right for a clean route and for plain downloads" \
+    "10 3|Normal|3 extra for every 10 packets (30% more traffic)" \
+    "10 5|Strong|5 extra for every 10 packets (50% more traffic), for more than 5% loss" || return 1
+  if [ "$how" = "0 0" ]; then
+    set_key "$f" fec_data ""; set_key "$f" fec_parity ""
+  else
+    set_key "$f" fec_data "fec_data = ${how% *}"; set_key "$f" fec_parity "fec_parity = ${how#* }"
+  fi
+  systemctl restart "pol-$n.service"
+  ok "saved and restarted — set it on one server only, the other one follows (if its pol is up to date)"
+}
+
 write_direct() {
   local name=$1 role=$2 addr=$3 token=$4 lip=$5 pip=$6 car=$7 paths=$8 amtu=$9 sni=${10:-} spsrc=${11:-} sppeer=${12:-}
   {
@@ -689,12 +913,20 @@ write_direct() {
     if [ -n "$sni" ]; then echo "sni_domain = \"$sni\""; fi
     echo "paths = $paths"
     echo "auto_mtu = $amtu"
+    if [ ${#D_PORTS[@]} -gt 0 ]; then
+      toml_ports "${D_PORTS[@]}"
+      echo "port_protocol = \"$D_PROTO\""
+    fi
+    if [ "$D_FEC" = true ]; then echo "fec_data = 10"; echo "fec_parity = 3"; fi
+    echo "web_port = $(next_web_port)"
     echo "log_level = \"info\""
   } > "$CFGDIR/$name.toml"
 }
 
 create_direct() {
-  local role=$1 name lip pip car spsrc="" sppeer="" sni="" paths amtu addr token
+  local role=$1 name lip pip car spsrc="" sppeer="" sni="" paths amtu addr token net
+  D_PORTS=(); D_SHARE=(); D_PROTO=tcp; D_FEC=false
+  net="$(next_tunnel_net)"
   if [ "$role" = server ]; then
     step "Direct tunnel, Iran server" "— an encrypted L3 link; this side listens"
   else
@@ -702,11 +934,12 @@ create_direct() {
   fi
   ask name "tunnel name" "$(default_name l3)" v_new_direct_name || return 1
   if [ "$role" = server ]; then
-    ask lip "this side's tunnel IP" 10.200.0.1 v_ipv4 || return 1
-    ask pip "the other side's tunnel IP" 10.200.0.2 v_ipv4 || return 1
+    ask lip "this side's tunnel IP" "$net.1" v_ipv4 || return 1
+    ask pip "the other side's tunnel IP" "$net.2" v_ipv4 || return 1
   else
-    ask lip "this side's tunnel IP" 10.200.0.2 v_ipv4 || return 1
-    ask pip "the other side's tunnel IP" 10.200.0.1 v_ipv4 || return 1
+    warn "enter the two tunnel IPs exactly as the Iran server shows them (its second tunnel uses 10.200.1.x, the third 10.200.2.x) — with other ones the tunnel connects but carries nothing"
+    ask lip "this side's tunnel IP" "$net.2" v_ipv4 || return 1
+    ask pip "the other side's tunnel IP" "$net.1" v_ipv4 || return 1
   fi
   step "Carrier" "— how this side's packets look on the wire (all but udp need root)"
   choose car 1 \
@@ -721,9 +954,11 @@ create_direct() {
   if ask_yn "$(printf '  measure the route and set the MTU automatically? [%sY%s/n]:' "$C_CYN" "$C_RESET")" y; then amtu=true; else amtu=false; fi
 
   if [ "$role" = server ]; then
-    ask addr "port to listen on" 3090 v_port || return 1
+    ask addr "tunnel port (the Kharej server connects to it)" "$(next_direct_port "$paths")" v_port || return 1
     read -rp "  the other side's REAL IP, only if it uses carrier spoof (Enter = no): " sppeer || sppeer=""
     if [ -n "$sppeer" ]; then v_ipv4 "$sppeer" || return 1; fi
+    ask_direct_ports "$pip" "" || return 1
+    if ask_yn "$(printf '\n  recover lost packets? (only for games and calls on a lossy route: 30%% more traffic, slower downloads) [y/%sN%s]:' "$C_CYN" "$C_RESET")" n; then D_FEC=true; fi
   else
     ask addr "Iran server address (IP:PORT)" "" v_hostport || return 1
     ask token "token (shown on the Iran server)" "" v_token || return 1
@@ -732,7 +967,13 @@ create_direct() {
   section "Summary"
   kv name "$name"; kv kind "direct tunnel, $(if [ "$role" = server ]; then printf Iran; else printf Kharej; fi) server"; kv "tunnel IPs" "$lip (this side)  <->  $pip"
   kv carrier "$car"; kv paths "$paths"; kv "auto MTU" "$amtu"
-  if [ "$role" = server ]; then kv listens "port $addr"; else kv server "$addr"; fi
+  if [ "$role" = server ]; then
+    kv listens "port $addr  (the Kharej server connects to it)"
+    if [ ${#D_PORTS[@]} -gt 0 ]; then kv public "${D_PORTS[*]}  ($(proto_label "$D_PROTO"))"; fi
+    if [ "$D_FEC" = true ]; then kv recovery "on, 3 extra for every 10 packets"; fi
+  else
+    kv server "$addr"
+  fi
   confirm_create || return 1
 
   if [ "$role" = server ]; then
@@ -745,7 +986,11 @@ create_direct() {
   fi
   write_direct "$name" "$role" "$addr" "$token" "$lip" "$pip" "$car" "$paths" "$amtu" "$sni" "$spsrc" "$sppeer"
   finish_create "$name" || return 1
-  if [ "$role" = server ]; then show_join "$name" || true; fi
+  if [ "$role" = server ]; then apply_shares; show_join "$name" || true; else hint_direct_service "$lip"; fi
+}
+
+hint_direct_service() {
+  hint "services on this server must listen on 0.0.0.0 or $1 to be reached through the tunnel (127.0.0.1 is not enough)"
 }
 
 # create_from_code — the other server's join code fills in everything
@@ -793,8 +1038,10 @@ create_from_code() {
       echo
       ask name "tunnel name" "$(default_name l3)" v_new_direct_name || return 1
       confirm_create || return 1
+      D_PORTS=(); D_PROTO=tcp; D_FEC=false
       write_direct "$name" client "$addr" "$token" "$lip" "$pip" "${car:-udp}" "${paths:-1}" "$amtu" "$sni"
-      finish_create "$name" ;;
+      finish_create "$name" || return 1
+      hint_direct_service "$lip" ;;
     *) err "this code is for a kind of tunnel this version does not know — update pol (Install / update) and try again"; return 1 ;;
   esac
 }
@@ -836,7 +1083,7 @@ do_create() {
   page "New tunnel" "step 1 — the type"
   choose type 1 \
     "reverse|Reverse|ports on the Iran server are forwarded to the Kharej server — the usual tunnel" \
-    "direct|Direct|a private encrypted network link (L3) between the two servers" || return 1
+    "direct|Direct|a private encrypted network link between the two servers, with forwarded ports if you want" || return 1
 
   page "New $type tunnel" "step 2 — which server is this?"
   choose side 1 \
@@ -929,7 +1176,7 @@ confirm_delete() {
 }
 
 draw_tunnel() {
-  local n=$1 f="$CFGDIR/$1.toml" kind tr up
+  local n=$1 f="$CFGDIR/$1.toml" kind tr up p
   kind="$(tunnel_kind "$f")"
   tunnel_state "$n"
   clear 2>/dev/null || true
@@ -949,7 +1196,22 @@ draw_tunnel() {
       kv kind "direct tunnel, $(if [ "$kind" = "direct server" ]; then printf Iran; else printf Kharej; fi) server — encrypted L3 link"
       kv carrier "$(cfg_get "$f" carrier)   paths $(cfg_get "$f" paths)   auto MTU $(cfg_get "$f" auto_mtu)"
       kv "tunnel IP" "$(cfg_get "$f" local_ip)  <->  $(cfg_get "$f" peer_ip)   (interface pol-$n)"
-      if [ "$kind" = "direct server" ]; then kv listens "$(cfg_get "$f" bind_addr)"; else kv server "$(cfg_get "$f" remote_addr)"; fi ;;
+      if [ "$kind" = "direct server" ]; then
+        kv listens "$(cfg_get "$f" bind_addr)  (the Kharej server connects here)"
+        p="$(list_ports "$f" | tr '\n' ' ')"
+        if [ -n "$p" ]; then
+          tr="$(cfg_get "$f" port_protocol)"
+          if [ -z "$tr" ] && [ "$(cfg_get "$f" accept_udp)" = true ]; then tr=both; fi
+          kv public "$p ($(proto_label "$tr"))"
+        else
+          kv public "none — choose Public ports below to add some"
+        fi
+      else
+        kv server "$(cfg_get "$f" remote_addr)"
+      fi
+      if [ -n "$(json_str "$ST_JSON" fec)" ]; then
+        kv recovery "on ($(json_str "$ST_JSON" fec))   lost packets rebuilt: $(json_num "$ST_JSON" rebuilt_packets)"
+      fi ;;
   esac
   if [ -n "$ST_JSON" ]; then
     if [ -n "$(json_list "$ST_JSON" ports_down)" ]; then
@@ -979,6 +1241,9 @@ draw_tunnel() {
   items+=("edit|Edit config|change it in an editor; checked before it is saved")
   case "$kind" in
     reverse*) items+=("perf|Performance profile|balance / turbo / aggressive / throughput") ;;
+    "direct server")
+      items+=("ports|Public ports|what users connect to on this server")
+      items+=("fec|Lost packets|rebuild lost packets, for games and calls on a bad route") ;;
   esac
   case "$kind" in
     *server) items+=("join|Join code|the code to paste on the Kharej server") ;;
@@ -1003,8 +1268,10 @@ tunnel_screen() {
       config) section "$CFGDIR/$n.toml"; sed 's/^/    /' "$CFGDIR/$n.toml"; pause ;;
       edit) run_action edit_config "$n" ;;
       perf) run_action set_performance "$n" ;;
+      ports) run_action set_direct_ports "$n" ;;
+      fec) run_action set_fec "$n" ;;
       join) run_action show_join "$n" ;;
-      delete) if confirm_delete "$n"; then remove_tunnel "$n"; ok "tunnel '$n' deleted"; sleep 1; return 0; else sleep 1; fi ;;
+      delete) if confirm_delete "$n"; then a="$(cfg_get "$CFGDIR/$n.toml" peer_ip)"; remove_tunnel "$n"; ok "tunnel '$n' deleted"; note_shared "$a"; sleep 1; return 0; else sleep 1; fi ;;
       *) if [ -n "$a" ]; then err "choose a number from the list"; sleep 1; fi ;;
     esac
   done

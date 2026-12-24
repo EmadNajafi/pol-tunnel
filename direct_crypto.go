@@ -80,6 +80,12 @@ func dmac(token string, parts ...[]byte) []byte {
 type directKeys struct {
 	send *aeadCounter
 	recv *aeadCounter
+
+	// this session's lost-packet recovery (fec.go)
+	enc       atomic.Pointer[fecEncoder] // nil = recovery packets are not sent
+	dec       fecDecoder
+	capsKnown atomic.Bool
+	capsAsked atomic.Int32
 }
 
 func deriveKeys(token string, ss []byte, initiator bool) (*directKeys, error) {

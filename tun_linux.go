@@ -5,6 +5,7 @@ package main
 import (
 	"fmt"
 	"os/exec"
+	"strings"
 	"syscall"
 	"time"
 	"unsafe"
@@ -129,6 +130,18 @@ func (t *tunDevice) configure(localIP, peerIP string, mtu int) error {
 		if out, err := exec.Command(s[0], s[1:]...).CombinedOutput(); err != nil {
 			return fmt.Errorf("%v: %v (%s)", s, err, out)
 		}
+	}
+	return nil
+}
+
+// setCongestion makes the TCP connections between this server and peerIP use
+// the named congestion control, whichever program opened them: the services
+// behind the tunnel are not ours to change. Only this one route is touched,
+// not the system's setting. For root the kernel loads the module by itself.
+func (t *tunDevice) setCongestion(localIP, peerIP, name string) error {
+	args := []string{"route", "replace", peerIP + "/32", "dev", t.name, "proto", "kernel", "scope", "link", "src", localIP, "congctl", name}
+	if out, err := exec.Command("ip", args...).CombinedOutput(); err != nil {
+		return fmt.Errorf("%v (%s)", err, strings.TrimSpace(string(out)))
 	}
 	return nil
 }

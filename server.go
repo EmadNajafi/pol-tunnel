@@ -5,7 +5,6 @@ import (
 	"errors"
 	"io"
 	"net"
-	"sort"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -29,8 +28,7 @@ type Server struct {
 	sessions []*Session
 	rr       int
 
-	downMu sync.Mutex
-	down   map[string]bool // public ports that could not be opened yet
+	portKeeper
 }
 
 func NewServer(cfg *ServerConfig) (*Server, error) {
@@ -38,7 +36,7 @@ func NewServer(cfg *ServerConfig) (*Server, error) {
 	if err != nil {
 		return nil, err
 	}
-	return &Server{cfg: cfg, ports: ports, stats: NewStats(), down: map[string]bool{}, pool: make(chan net.Conn, cfg.ChannelSize)}, nil
+	return &Server{cfg: cfg, ports: ports, stats: NewStats(), pool: make(chan net.Conn, cfg.ChannelSize)}, nil
 }
 
 func (s *Server) Run() error {
@@ -49,9 +47,10 @@ func (s *Server) Run() error {
 	logf("info", "server listening on %s (transport=%s)", s.cfg.BindAddr, s.cfg.Transport)
 
 	for _, pm := range s.ports {
-		s.keepListening(pm, "tcp", s.listenTCP)
+		pm := pm
+		s.keepOpen(pm.Listen, "tcp", func() error { return s.listenTCP(pm) })
 		if s.cfg.AcceptUDP {
-			s.keepListening(pm, "udp", s.listenUDP)
+			s.keepOpen(pm.Listen, "udp", func() error { return s.listenUDP(pm) })
 		}
 	}
 	s.stats.Info = func() map[string]any {
@@ -344,48 +343,6 @@ func (s *Server) open(proto byte, target, src string) (io.ReadWriteCloser, error
 // ---- public ports ----
 
 const acceptPause = time.Second
-
-// portRetry is how often a public port that could not be opened is tried again.
-var portRetry = 5 * time.Second
-
-// keepListening opens a public port, and keeps trying when it cannot (usually
-// because another program holds it). One such port used to stop the whole
-// tunnel, and every other port with it.
-func (s *Server) keepListening(pm PortMap, proto string, listen func(PortMap) error) {
-	err := listen(pm)
-	if err == nil {
-		return
-	}
-	name := pm.Listen + "/" + proto
-	logf("error", "port %s cannot be opened: %v — the other ports work; trying again every %v", name, err, portRetry)
-	s.downMu.Lock()
-	s.down[name] = true
-	s.downMu.Unlock()
-	go func() {
-		for {
-			time.Sleep(portRetry)
-			if listen(pm) == nil {
-				break
-			}
-		}
-		s.downMu.Lock()
-		delete(s.down, name)
-		s.downMu.Unlock()
-		logf("info", "port %s is open now", name)
-	}()
-}
-
-// portsDown lists the public ports that are not open right now.
-func (s *Server) portsDown() []string {
-	s.downMu.Lock()
-	defer s.downMu.Unlock()
-	out := make([]string, 0, len(s.down))
-	for name := range s.down {
-		out = append(out, name)
-	}
-	sort.Strings(out)
-	return out
-}
 
 func (s *Server) listenTCP(pm PortMap) error {
 	ln, err := net.Listen("tcp", pm.Listen)

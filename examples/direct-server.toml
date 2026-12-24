@@ -17,6 +17,20 @@ carrier = "udp"                # this side's outgoing packets: udp | spoof | pck
 paths = 1                      # UDP sockets on consecutive ports, one flow each; SAME on both sides
 auto_mtu = true                # measure the route and set the interface MTU to match
 
+# Public ports of this server, forwarded through the tunnel. The service on the
+# other side must listen on 0.0.0.0 or its tunnel IP, not only on 127.0.0.1.
+#   "443"        this server :443  ->  peer_ip:443
+#   "8080=80"    this server :8080 ->  peer_ip:80       "2000-2010"  a range
+#   "444=10.200.0.2:443|10.200.1.2:443"   two Kharej servers (one tunnel each) share the users
+ports = ["443"]
+port_protocol = "tcp"          # tcp | udp | both
+
+# fec_data = 10                # rebuild lost packets: 3 extra for every 10 (30% more traffic); for games
+# fec_parity = 3               # and calls on a lossy route. One side is enough, the other one follows.
+# congestion = "system"        # TCP through the tunnel uses BBR; this leaves the system's setting
+# mss_clamp = 0                # TCP segment size limit: 0 = automatic, -1 = off
+# web_port = 2061              # status on http://127.0.0.1:2061
+
 log_level = "info"
 # After it's up: both machines can reach each other at the tunnel IPs above.
 # e.g. run any service on 10.200.0.1 and reach it from the peer, or add your
