@@ -12,6 +12,8 @@ connection_pool = 8           # idle data conns (tcp/ws) or mux sessions (*mux)
 retry_interval = 3
 dial_timeout = 10
 nodelay = true
+# congestion = "system"       # tcp/ws tunnels ask Linux for BBR (much faster when packets get lost);
+#                             # "system" keeps the server's own setting. Each side sets its own sending direction
 keepalive_period = 75
 heartbeat = 20
 mux_framesize = 32768

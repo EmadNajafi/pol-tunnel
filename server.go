@@ -5,7 +5,9 @@ import (
 	"errors"
 	"io"
 	"net"
+	"sort"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -26,6 +28,9 @@ type Server struct {
 	sessMu   sync.Mutex
 	sessions []*Session
 	rr       int
+
+	downMu sync.Mutex
+	down   map[string]bool // public ports that could not be opened yet
 }
 
 func NewServer(cfg *ServerConfig) (*Server, error) {
@@ -33,7 +38,7 @@ func NewServer(cfg *ServerConfig) (*Server, error) {
 	if err != nil {
 		return nil, err
 	}
-	return &Server{cfg: cfg, ports: ports, stats: NewStats(), pool: make(chan net.Conn, cfg.ChannelSize)}, nil
+	return &Server{cfg: cfg, ports: ports, stats: NewStats(), down: map[string]bool{}, pool: make(chan net.Conn, cfg.ChannelSize)}, nil
 }
 
 func (s *Server) Run() error {
@@ -44,13 +49,9 @@ func (s *Server) Run() error {
 	logf("info", "server listening on %s (transport=%s)", s.cfg.BindAddr, s.cfg.Transport)
 
 	for _, pm := range s.ports {
-		if err := s.listenTCP(pm); err != nil {
-			return err
-		}
+		s.keepListening(pm, "tcp", s.listenTCP)
 		if s.cfg.AcceptUDP {
-			if err := s.listenUDP(pm); err != nil {
-				return err
-			}
+			s.keepListening(pm, "udp", s.listenUDP)
 		}
 	}
 	s.stats.Info = func() map[string]any {
@@ -60,17 +61,30 @@ func (s *Server) Run() error {
 		s.ctlMu.Lock()
 		connected := s.ctl != nil || n > 0
 		s.ctlMu.Unlock()
-		return map[string]any{"transport": s.cfg.Transport, "client_connected": connected, "pooled_conns": len(s.pool), "mux_sessions": n}
+		return map[string]any{"transport": s.cfg.Transport, "client_connected": connected, "pooled_conns": len(s.pool), "mux_sessions": n,
+			"ports_down": s.portsDown()}
 	}
 	s.stats.Serve(s.cfg.WebPort)
 	if !isMux(s.cfg.Transport) {
 		go s.poolPinger()
 	}
 
+	return s.acceptTunnel(ln)
+}
+
+// acceptTunnel takes the client's conns until the listener is closed.
+func (s *Server) acceptTunnel(ln TransportListener) error {
 	for {
 		c, err := ln.Accept()
-		if err != nil {
+		if errors.Is(err, net.ErrClosed) {
 			return err
+		}
+		if err != nil {
+			// out of file descriptors, or a conn that was gone before we took
+			// it: ending the process would cut every user of the tunnel
+			logf("error", "accept on the tunnel port: %v", err)
+			time.Sleep(acceptPause)
+			continue
 		}
 		go s.handleTunnelConn(c)
 	}
@@ -329,6 +343,50 @@ func (s *Server) open(proto byte, target, src string) (io.ReadWriteCloser, error
 
 // ---- public ports ----
 
+const acceptPause = time.Second
+
+// portRetry is how often a public port that could not be opened is tried again.
+var portRetry = 5 * time.Second
+
+// keepListening opens a public port, and keeps trying when it cannot (usually
+// because another program holds it). One such port used to stop the whole
+// tunnel, and every other port with it.
+func (s *Server) keepListening(pm PortMap, proto string, listen func(PortMap) error) {
+	err := listen(pm)
+	if err == nil {
+		return
+	}
+	name := pm.Listen + "/" + proto
+	logf("error", "port %s cannot be opened: %v — the other ports work; trying again every %v", name, err, portRetry)
+	s.downMu.Lock()
+	s.down[name] = true
+	s.downMu.Unlock()
+	go func() {
+		for {
+			time.Sleep(portRetry)
+			if listen(pm) == nil {
+				break
+			}
+		}
+		s.downMu.Lock()
+		delete(s.down, name)
+		s.downMu.Unlock()
+		logf("info", "port %s is open now", name)
+	}()
+}
+
+// portsDown lists the public ports that are not open right now.
+func (s *Server) portsDown() []string {
+	s.downMu.Lock()
+	defer s.downMu.Unlock()
+	out := make([]string, 0, len(s.down))
+	for name := range s.down {
+		out = append(out, name)
+	}
+	sort.Strings(out)
+	return out
+}
+
 func (s *Server) listenTCP(pm PortMap) error {
 	ln, err := net.Listen("tcp", pm.Listen)
 	if err != nil {
@@ -367,7 +425,7 @@ type udpPeer struct {
 	stream io.ReadWriteCloser // nil until the tunnel stream is open
 	out    chan []byte
 	gone   chan struct{} // closed when the peer is dropped
-	last   time.Time
+	last   atomic.Int64  // unix nanos of the last datagram, in either direction
 }
 
 func (s *Server) listenUDP(pm PortMap) error {
@@ -404,7 +462,7 @@ func (s *Server) listenUDP(pm PortMap) error {
 			idle := map[string]*udpPeer{}
 			mu.Lock()
 			for k, p := range peers {
-				if time.Since(p.last) > s.cfg.UDPIdle {
+				if time.Since(time.Unix(0, p.last.Load())) > s.cfg.UDPIdle {
 					idle[k] = p
 				}
 			}
@@ -441,6 +499,7 @@ func (s *Server) listenUDP(pm PortMap) error {
 				if err != nil {
 					return
 				}
+				p.last.Store(time.Now().UnixNano())
 				st.BytesOut.Add(int64(n))
 				uc.WriteToUDP(rb[:n], addr)
 			}
@@ -487,7 +546,7 @@ func (s *Server) listenUDP(pm PortMap) error {
 				st.Total.Add(1)
 				go serve(key, p, addr)
 			}
-			p.last = time.Now()
+			p.last.Store(time.Now().UnixNano())
 			mu.Unlock()
 			select {
 			case p.out <- pkt:

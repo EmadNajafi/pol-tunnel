@@ -59,3 +59,20 @@ func tcpStalled(c *net.TCPConn) bool {
 	}
 	return stalled
 }
+
+// setCongestion picks the TCP congestion control of one socket. For root the
+// kernel loads the module by itself when it is not there yet.
+func setCongestion(c *net.TCPConn, name string) error {
+	rc, err := c.SyscallConn()
+	if err != nil {
+		return err
+	}
+	var serr error
+	err = rc.Control(func(fd uintptr) {
+		serr = syscall.SetsockoptString(int(fd), syscall.IPPROTO_TCP, syscall.TCP_CONGESTION, name)
+	})
+	if err != nil {
+		return err
+	}
+	return serr
+}
