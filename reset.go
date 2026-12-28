@@ -101,3 +101,20 @@ func connStalled(c net.Conn) bool {
 	s, ok := c.(interface{ stalled() bool })
 	return ok && s.stalled()
 }
+
+// goneCheck is how often a connection with one direction finished is checked.
+var goneCheck = 15 * time.Second
+
+// peerGone reports whether the other end of c no longer exists at all, as
+// opposed to having finished sending. For TCP the keepalive finds out: an end
+// that is really gone answers it with a reset, or not at all.
+func peerGone(c any) bool {
+	if tc := tcpOf(c); tc != nil {
+		return tcpClosed(tc)
+	}
+	if a, ok := c.(*aeadConn); ok {
+		return peerGone(a.Conn)
+	}
+	g, ok := c.(interface{ gone() bool })
+	return ok && g.gone()
+}

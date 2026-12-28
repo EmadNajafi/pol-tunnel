@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"sync/atomic"
 	"time"
 )
 
@@ -114,6 +115,7 @@ func serverHandshake(c net.Conn, token string, encrypt bool) (byte, net.Conn, er
 		return 0, nil, err
 	}
 	conn := c
+	noteEncryption(sFlags, cFlags)
 	if sFlags&encFlag != 0 && cFlags&encFlag != 0 {
 		ss, err := sharedSecret(eph, cPub)
 		if err != nil {
@@ -162,6 +164,7 @@ func clientHandshake(c net.Conn, token string, kind byte, encrypt bool) (net.Con
 		return nil, errors.New("handshake: server failed to prove the token")
 	}
 	conn := c
+	noteEncryption(cFlags, sFlags)
 	if sFlags&encFlag != 0 && cFlags&encFlag != 0 {
 		ss, err := sharedSecret(eph, sPub)
 		if err != nil {
@@ -176,15 +179,35 @@ func clientHandshake(c net.Conn, token string, kind byte, encrypt bool) (net.Con
 	return conn, nil
 }
 
+// encryptionDiffers is set while only one of the two servers has encryption on.
+var encryptionDiffers atomic.Bool
+
+// noteEncryption is told both sides' flags of a completed handshake (they are
+// covered by the token's MAC, so nobody on the way can have changed them). A
+// tunnel with encryption on one side only runs without it; that must be known.
+func noteEncryption(mine, theirs byte) {
+	differs := (mine^theirs)&encFlag != 0
+	if encryptionDiffers.Swap(differs) == differs || !differs {
+		return
+	}
+	who := "the other server"
+	if mine&encFlag == 0 {
+		who = "this server"
+	}
+	logf("warn", "the tunnel is NOT encrypted: encryption is off on %s — set encryption = true on both", who)
+}
+
+const maxOpenAddr = 255 // one byte for each address length
+
+var errOpenAddrTooLong = errors.New("open header: address exceeds 255 bytes")
+
 // encodeOpen is the open header body (used by both pooled data conns and mux
 // SYN frames):  proto[1] | tlen[1] | target | slen[1] | src
-// src is the visitor's address (for PROXY protocol); it may be empty.
+// src is the visitor's address (for PROXY protocol); it may be empty. A nil
+// result means an address cannot be represented in this protocol.
 func encodeOpen(proto byte, target, src string) []byte {
-	if len(target) > 255 {
-		target = target[:255]
-	}
-	if len(src) > 255 {
-		src = src[:255]
+	if len(target) > maxOpenAddr || len(src) > maxOpenAddr {
+		return nil // never shorten a host:port, even for programmatic callers
 	}
 	b := make([]byte, 0, 3+len(target)+len(src))
 	b = append(b, proto, byte(len(target)))
@@ -213,7 +236,11 @@ func decodeOpen(p []byte) (proto byte, target, src string, ok bool) {
 }
 
 func writeOpenHeader(w io.Writer, proto byte, target, src string) error {
-	_, err := w.Write(encodeOpen(proto, target, src))
+	header := encodeOpen(proto, target, src)
+	if header == nil {
+		return errOpenAddrTooLong
+	}
+	_, err := w.Write(header)
 	return err
 }
 

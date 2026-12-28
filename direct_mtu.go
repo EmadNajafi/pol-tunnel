@@ -77,7 +77,7 @@ func (e *directEngine) probe(size int) bool {
 	if plainLen < ctlHdr {
 		plainLen = ctlHdr
 	}
-	for try := 0; try < directProbeTries; try++ {
+	for try := 0; try < directProbeTries && !e.stopped(); try++ {
 		var idb [4]byte
 		rand.Read(idb[:])
 		id := binary.BigEndian.Uint32(idb[:])
@@ -89,6 +89,9 @@ func (e *directEngine) probe(size int) bool {
 	wait:
 		for {
 			select {
+			case <-e.done:
+				deadline.Stop()
+				return false
 			case got := <-e.probeAcks:
 				if got == id {
 					deadline.Stop()
@@ -111,7 +114,7 @@ func (e *directEngine) measureMTU() int {
 	if !e.probe(lo) {
 		return 0
 	}
-	for lo < hi {
+	for lo < hi && !e.stopped() {
 		mid := (lo + hi + 1) / 2
 		if e.probe(mid) {
 			lo = mid
@@ -149,9 +152,10 @@ func (e *directEngine) currentRoute() int {
 
 // autoMTULoop measures once the tunnel is up, then every directMTUInterval.
 func (e *directEngine) autoMTULoop() {
-	for {
-		for !e.isUp() {
-			time.Sleep(time.Second)
+	for !e.stopped() {
+		if !e.isUp() {
+			e.wait(time.Second)
+			continue
 		}
 		best := e.measureMTU()
 		if best != 0 && best < e.currentRoute() {
@@ -161,6 +165,9 @@ func (e *directEngine) autoMTULoop() {
 			if again := e.measureMTU(); again > best {
 				best = again
 			}
+		}
+		if e.stopped() {
+			return
 		}
 		if best == 0 {
 			logf("warn", "direct: auto MTU: the peer did not answer probes (older pol on the other side?); keeping mtu %d", e.currentMTU())
@@ -173,6 +180,6 @@ func (e *directEngine) autoMTULoop() {
 			e.mu.Unlock()
 			e.applyMTU()
 		}
-		time.Sleep(directMTUInterval)
+		e.wait(directMTUInterval)
 	}
 }

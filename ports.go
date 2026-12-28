@@ -40,6 +40,9 @@ func ParsePorts(entries []string) ([]PortMap, error) {
 			return nil, fmt.Errorf("ports entry %q: %v", raw, err)
 		}
 		for _, m := range maps {
+			if len(m.Target) > maxOpenAddr {
+				return nil, fmt.Errorf("ports entry %q: target exceeds %d bytes", raw, maxOpenAddr)
+			}
 			if seen[m.Listen] {
 				return nil, fmt.Errorf("listen address %s used twice", m.Listen)
 			}

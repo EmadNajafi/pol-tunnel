@@ -172,6 +172,10 @@ func (s *Session) writeFrame(cmd byte, id uint32, p []byte) error {
 
 // Open creates a new stream and sends SYN carrying the open header.
 func (s *Session) Open(proto byte, target, src string) (*Stream, error) {
+	header := encodeOpen(proto, target, src)
+	if header == nil {
+		return nil, errOpenAddrTooLong
+	}
 	s.mu.Lock()
 	if s.IsClosed() {
 		s.mu.Unlock()
@@ -183,7 +187,7 @@ func (s *Session) Open(proto byte, target, src string) (*Stream, error) {
 	s.streams[id] = st
 	s.mu.Unlock()
 
-	if err := s.writeFrame(cmdSYN, id, encodeOpen(proto, target, src)); err != nil {
+	if err := s.writeFrame(cmdSYN, id, header); err != nil {
 		return nil, err
 	}
 	st.grantExtra()
@@ -372,6 +376,13 @@ func (st *Stream) abort() {
 	st.reset = true // Read hands out what already arrived, then the error
 	st.mu.Unlock()
 	st.cond.Broadcast()
+}
+
+// gone reports whether the peer aborted the stream (see peerGone).
+func (st *Stream) gone() bool {
+	st.mu.Lock()
+	defer st.mu.Unlock()
+	return st.reset
 }
 
 func (st *Stream) addCredit(n int) {

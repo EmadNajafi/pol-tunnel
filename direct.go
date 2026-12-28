@@ -122,6 +122,8 @@ type directEngine struct {
 	probeAcks chan uint32 // auto MTU: ids of acknowledged probes
 	cleanup   func()      // carrier teardown (e.g. remove the RST firewall rule)
 	closeOnce sync.Once
+	done      chan struct{}
+	workers   sync.WaitGroup // maintenance and MTU probing
 }
 
 const (
@@ -274,6 +276,7 @@ func newDirectEngine(cfg *DirectConfig, dev l3Device, paths []*directPath, peers
 		routeSize: cfg.MTU + directOverhead,
 		seenInit:  map[[x25519Len]byte]time.Time{},
 		probeAcks: make(chan uint32, 16),
+		done:      make(chan struct{}),
 	}
 	if cfg.SpoofPeerIP != "" {
 		if e.spoofPeer = net.ParseIP(cfg.SpoofPeerIP).To4(); e.spoofPeer == nil {
@@ -295,27 +298,59 @@ func newDirectEngineUDP(cfg *DirectConfig, dev l3Device, socks []*net.UDPConn, p
 
 // run starts the engine and blocks until a socket or the device fails.
 func (e *directEngine) run() error {
+	// Serialize worker registration with close, including a stop racing startup.
+	e.mu.Lock()
+	if e.stopped() {
+		e.mu.Unlock()
+		return net.ErrClosed
+	}
+	defer e.close()
 	errc := make(chan error, len(e.paths)+1)
-	go e.maintain()
+	e.workers.Add(1)
+	go func() { defer e.workers.Done(); e.maintain() }()
 	if e.cfg.AutoMTU {
-		go e.autoMTULoop()
+		e.workers.Add(1)
+		go func() { defer e.workers.Done(); e.autoMTULoop() }()
 	}
 	go func() { errc <- e.devToNet() }()
 	for _, p := range e.paths {
 		go func(p *directPath) { errc <- e.readLoop(p) }(p)
 	}
+	e.mu.Unlock()
 	return <-errc
 }
 
 func (e *directEngine) close() {
 	e.closeOnce.Do(func() {
+		e.mu.Lock()
+		close(e.done)
+		e.mu.Unlock()
 		for _, p := range e.paths {
 			p.io.Close()
 		}
+		e.workers.Wait()
 		if e.cleanup != nil {
 			e.cleanup()
 		}
 	})
+}
+
+func (e *directEngine) stopped() bool {
+	select {
+	case <-e.done:
+		return true
+	default:
+		return false
+	}
+}
+
+func (e *directEngine) wait(d time.Duration) {
+	timer := time.NewTimer(d)
+	defer timer.Stop()
+	select {
+	case <-e.done:
+	case <-timer.C:
+	}
 }
 
 // targetLocked returns the send target for path i, falling back to any path
@@ -389,7 +424,7 @@ func (e *directEngine) sendWith(k *directKeys, p []byte, path int, protect bool)
 // re-handshakes when the peer goes silent; both sides send keepalives on every
 // idle path (so each path's NAT mapping and learned address stay fresh).
 func (e *directEngine) maintain() {
-	for {
+	for ; !e.stopped(); e.wait(time.Second) {
 		now := time.Now()
 		e.mu.Lock()
 		up, lastRecv := e.up, time.Unix(0, e.lastRecvNs.Load())
@@ -418,7 +453,6 @@ func (e *directEngine) maintain() {
 				if err != nil {
 					e.mu.Unlock()
 					logf("error", "direct: %v", err)
-					time.Sleep(time.Second)
 					continue
 				}
 				e.clientEph, e.initMsg, e.initAt = eph, makeInit(e.cfg.Token, eph.PublicKey().Bytes(), now), now
@@ -442,7 +476,6 @@ func (e *directEngine) maintain() {
 				}
 			}
 		}
-		time.Sleep(time.Second)
 	}
 }
 

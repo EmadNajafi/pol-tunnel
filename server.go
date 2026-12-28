@@ -60,7 +60,7 @@ func (s *Server) Run() error {
 		s.ctlMu.Lock()
 		connected := s.ctl != nil || n > 0
 		s.ctlMu.Unlock()
-		return map[string]any{"transport": s.cfg.Transport, "client_connected": connected, "pooled_conns": len(s.pool), "mux_sessions": n,
+		return map[string]any{"transport": s.cfg.Transport, "client_connected": connected, "pooled_conns": len(s.pool), "mux_sessions": n, "encryption_differs": encryptionDiffers.Load(),
 			"ports_down": s.portsDown()}
 	}
 	s.stats.Serve(s.cfg.WebPort)

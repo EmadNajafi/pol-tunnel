@@ -230,14 +230,17 @@ func (c *arqConn) input(data []byte) {
 		data = data[arqHeader+plen:]
 
 		c.rmtWnd = uint32(wnd)
-		c.processUna(una)
+		// An ACK with seqn == una is cumulative only. PUSH and PING
+		// piggyback a cumulative ACK but have unrelated sequence numbers.
+		ack := una
+		if cmd == arqAck {
+			ack = seqn
+		}
+		c.processUna(una, ack)
 		switch cmd {
 		case arqAck:
 			c.lastAckAt = time.Now()
-			// seqn is a selective ack for a *received* segment. A frame whose
-			// seqn equals its own una is a cumulative-only ack (seqn = rcvNext,
-			// the next expected / missing seq) — never mark that as received.
-			if seqn != una {
+			if seqLess(una, seqn) {
 				c.processAck(seqn)
 			}
 			woke = true
@@ -258,14 +261,15 @@ func (c *arqConn) input(data []byte) {
 }
 
 // processUna drops in-flight segments the peer has cumulatively acked.
-func (c *arqConn) processUna(una uint32) {
+func (c *arqConn) processUna(una, ack uint32) {
 	n := 0
 	for len(c.sndBuf) > 0 && seqLess(c.sndBuf[0].seq, una) {
 		s := c.sndBuf[0]
-		// (no round-trip sample here: a cumulative ack can cover a segment long
-		// after it arrived, when its own ack was lost, and such samples blew the
-		// smoothed round trip, and with it every timeout, up to seconds on a lossy
-		// path; samples come only from a segment's own ack, in processAck)
+		// An in-order segment's own ACK also advances una. Take its sample
+		// before dropping it, never samples from its older neighbours.
+		if s.seq == ack && !s.acked && s.xmit == 1 {
+			c.updateRTT(time.Since(s.sentAt))
+		}
 		c.sndBuf = c.sndBuf[1:]
 		c.sndUna = s.seq + 1
 		n++
@@ -278,13 +282,20 @@ func (c *arqConn) processUna(una uint32) {
 }
 
 func (c *arqConn) processAck(seq uint32) {
-	for _, s := range c.sndBuf {
-		if s.seq == seq {
-			if !s.acked && s.xmit == 1 {
-				c.updateRTT(time.Since(s.sentAt))
-			}
-			s.acked = true
-		} else if seqLess(s.seq, seq) && !s.acked {
+	// sndBuf holds contiguous sequence numbers, including selectively
+	// acknowledged entries behind a gap. Repeated ACKs must not count as
+	// additional evidence that the earlier segments were lost.
+	idx := seq - c.sndUna
+	if idx >= uint32(len(c.sndBuf)) || c.sndBuf[idx].acked {
+		return
+	}
+	acked := c.sndBuf[idx]
+	if acked.xmit == 1 {
+		c.updateRTT(time.Since(acked.sentAt))
+	}
+	acked.acked = true
+	for _, s := range c.sndBuf[:idx] {
+		if !s.acked {
 			s.fastHits++
 		}
 	}
@@ -354,14 +365,17 @@ func (c *arqConn) endRound(now time.Time) {
 		if excess > 0.5 {
 			excess = 0.5
 		}
-		c.cwnd = int(float64(c.cwnd) * (1 - excess))
+		// Round both adjustments to the nearest segment. Flooring both
+		// the remaining window and the growth biased every measured round
+		// downward, especially with small windows on lossy paths.
+		c.cwnd = int(float64(c.cwnd)*(1-excess) + 0.5)
 		c.clampCwnd()
 		if c.ssthresh > c.cwnd {
 			c.ssthresh = c.cwnd // congestion found: slow start is over
 		}
 	}
 	if c.cwnd >= c.ssthresh {
-		step := c.cwnd / 16
+		step := (c.cwnd + 8) / 16
 		if step < 1 {
 			step = 1
 		}
@@ -371,7 +385,14 @@ func (c *arqConn) endRound(now time.Time) {
 }
 
 func (c *arqConn) onPush(seq uint32, flags byte, payload []byte) {
-	if !seqLess(seq, c.rcvNext) && seq-c.rcvNext >= uint32(c.t.recvWnd) {
+	// Reserve a slot for every hole before seq, as well as the bytes the
+	// reader still holds. Keep ACKing old duplicates.
+	// A peer up to v0.7.0 goes on sending one segment at a time into a closed
+	// window. Refusing those looks like loss to it, and it is slow for a while
+	// after the reader is back; taking them all grew the backlog of a stalled
+	// reader without end. So they are taken up to one more window.
+	probe := seq == c.rcvNext && len(c.rStream) < 2*c.t.recvWnd*arqMTU
+	if !seqLess(seq, c.rcvNext) && !probe && seq-c.rcvNext >= uint32(c.receiveSpan()) {
 		// Beyond the window: it is dropped, so it must not be acknowledged (the
 		// sender would never send it again). Tell it what we do have instead.
 		c.ackUna = true
@@ -456,9 +477,8 @@ func (c *arqConn) sendWindow() int {
 	if w > c.t.sendCap {
 		w = c.t.sendCap
 	}
-	if w < 1 {
-		w = 1 // let a zero window probe so it can recover
-	}
+	// A full receiver advertises new credit after a read. Its periodic
+	// keepalive also carries the window if that update gets lost.
 	return w
 }
 
@@ -561,16 +581,22 @@ func (c *arqConn) stalled() bool {
 	return c.closed || silent > 3*arqPingEvery || (silent > time.Second && len(c.sndBuf) > 0 && c.sndBuf[0].xmit >= 3)
 }
 
+// gone reports whether the conn is over (see peerGone).
+func (c *arqConn) gone() bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.closed
+}
+
+// receiveSpan is the range of acceptable sequence numbers starting at
+// rcvNext. Out-of-order packets occupy positions inside that range.
+func (c *arqConn) receiveSpan() int {
+	return max(0, c.t.recvWnd-(len(c.rStream)+arqMTU-1)/arqMTU)
+}
+
 // recvWindow is the free receive window advertised to the peer, in segments.
-// Delivered-but-unread bytes (rStream) count against it too: without that a
-// fast sender and a slow reader (e.g. a download to a slow visitor) would grow
-// rStream without bound, since the window would never shrink.
 func (c *arqConn) recvWindow() uint16 {
-	free := c.t.recvWnd - len(c.rcvBuf) - (len(c.rStream)+arqMTU-1)/arqMTU
-	if free < 0 {
-		free = 0
-	}
-	return uint16(free)
+	return uint16(max(0, c.receiveSpan()-len(c.rcvBuf)))
 }
 
 func (c *arqConn) flush() {
@@ -585,12 +611,23 @@ func (c *arqConn) flush() {
 		}
 		c.obuf = c.appendSeg(c.obuf, arqAck, 0, seq, wnd, nil)
 	}
-	// The window reopened after the application drained a backlog: tell the
-	// sender now instead of waiting for its next zero-window probe.
-	if int(c.lastWndSent) < c.t.recvWnd/4 && int(wnd) >= c.t.recvWnd/2 && len(c.acks) == 0 && c.rcvNext == c.lastAckSent {
-		addAck(c.rcvNext)
+	// Advertise even a partial read after a full stop. A reader may
+	// need the next segment before it can drain the rest of the window.
+	if (c.lastWndSent == 0 && wnd > 0) || (int(c.lastWndSent) < c.t.recvWnd/2 && int(wnd) >= c.t.recvWnd/2) {
+		c.ackUna = true
 	}
 	c.lastWndSent = wnd
+	// A cumulative ACK cannot cover packets beyond a hole. Repeat grouped
+	// selective ACKs in a separate datagram so one lost ACK batch doesn't
+	// trigger a burst of retransmissions at the measured timeout.
+	if len(c.rcvBuf) > 0 && len(c.acks) > 1 {
+		for _, seq := range c.acks {
+			if seqLess(c.rcvNext, seq) {
+				addAck(seq)
+			}
+		}
+		c.sendOut()
+	}
 	for _, seq := range c.acks {
 		addAck(seq)
 	}
@@ -752,6 +789,7 @@ func (c *arqConn) Close() error {
 		return nil
 	}
 	c.closing = true
+	c.stopDeadlinesLocked()
 	c.rStream = nil
 	c.lastProgress = time.Now()
 	c.rc.Broadcast()
@@ -782,6 +820,7 @@ func (c *arqConn) failLocked(err error) {
 		return
 	}
 	c.closed = true
+	c.stopDeadlinesLocked()
 	c.closeErr = err
 	c.rc.Broadcast()
 	c.signal()
@@ -812,12 +851,19 @@ func (c *arqConn) SetWriteDeadline(t time.Time) error {
 	return nil
 }
 
+// Deadline callbacks retain the entire connection. Once Close starts,
+// only the ARQ drain timer matters, and a peer reset skips Close entirely.
+func (c *arqConn) stopDeadlinesLocked() {
+	c.arm(&c.rdTmr, time.Time{})
+	c.arm(&c.wrTmr, time.Time{})
+}
+
 func (c *arqConn) arm(tmr **time.Timer, t time.Time) {
 	if *tmr != nil {
 		(*tmr).Stop()
 		*tmr = nil
 	}
-	if t.IsZero() {
+	if t.IsZero() || c.closing || c.closed {
 		return
 	}
 	d := time.Until(t)

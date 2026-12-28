@@ -14,3 +14,4 @@ func bigBuffers(c *net.UDPConn, size int) {
 func tcpUnsent(c *net.TCPConn) int                    { return 0 }
 func tcpStalled(c *net.TCPConn) bool                  { return false }
 func setCongestion(c *net.TCPConn, name string) error { return nil }
+func tcpClosed(c *net.TCPConn) bool                   { return false }

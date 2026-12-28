@@ -17,20 +17,20 @@ import (
 // to the target address named in each open header.
 type Client struct {
 	cfg   *ClientConfig
-	dial  Dialer
+	dial  func(context.Context, byte) (net.Conn, error)
 	stats *Stats
 	links atomic.Int32 // live links to the server: mux sessions, or 1 for the control channel
 }
 
 func NewClient(cfg *ClientConfig) *Client {
-	return &Client{cfg: cfg, dial: NewDialer(cfg), stats: NewStats()}
+	return &Client{cfg: cfg, dial: newClientDialer(cfg), stats: NewStats()}
 }
 
 func (c *Client) Run() error {
 	c.stats.Info = func() map[string]any {
 		n := c.links.Load()
 		return map[string]any{"transport": c.cfg.Transport, "remote": c.cfg.RemoteAddr,
-			"server_connected": n > 0, "links": n}
+			"server_connected": n > 0, "links": n, "encryption_differs": encryptionDiffers.Load()}
 	}
 	c.stats.Serve(c.cfg.WebPort)
 	if isMux(c.cfg.Transport) {
@@ -44,7 +44,7 @@ func (c *Client) Run() error {
 }
 
 func (c *Client) connect(ctx context.Context, kind byte) (net.Conn, error) {
-	conn, err := c.dial(ctx)
+	conn, err := c.dial(ctx, kind)
 	if err != nil {
 		return nil, err
 	}
