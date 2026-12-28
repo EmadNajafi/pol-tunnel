@@ -131,6 +131,7 @@ func Listen(cfg *ServerConfig) (TransportListener, error) {
 	wl.srv = &http.Server{
 		Handler:           wsServerHandler(cfg.Path, wl.out),
 		ReadHeaderTimeout: 10 * time.Second,
+		IdleTimeout:       30 * time.Second, // a browser or scanner that asked for a page and stayed
 		ErrorLog:          nil,
 	}
 	go wl.srv.Serve(ln)
@@ -179,21 +180,37 @@ func selfSigned() (tls.Certificate, error) {
 
 type Dialer func(ctx context.Context) (net.Conn, error)
 
+// NewDialer makes standalone connections, rotating on each attempt.
 func NewDialer(cfg *ClientConfig) Dialer {
+	dial := newClientDialer(cfg)
+	return func(ctx context.Context) (net.Conn, error) { return dial(ctx, connControl) }
+}
+
+func newClientDialer(cfg *ClientConfig) func(context.Context, byte) (net.Conn, error) {
 	if strings.HasPrefix(cfg.Transport, "spoof") {
-		return newSpoofDialer(cfg)
+		dial := newSpoofDialer(cfg)
+		return func(ctx context.Context, _ byte) (net.Conn, error) { return dial(ctx) }
 	}
 	addrs := cfg.allRemotes()
 	cm := &cfg.Common
-	var idx atomic.Uint32
-	return func(ctx context.Context) (net.Conn, error) {
-		// Rotate the address on every attempt, so a dead server is skipped on the
-		// next retry and backups are tried deterministically (round-robin across
-		// however many are healthy).
-		remote := addrs[int(idx.Add(1)-1)%len(addrs)]
+	var attempt atomic.Uint32
+	return func(ctx context.Context, kind byte) (net.Conn, error) {
+		// Only a new control channel or independent mux session selects a
+		// server. Both persistent and on-demand workers belong to that
+		// control channel; its context is cancelled before the next attempt.
+		var n uint32
+		if kind == connData {
+			n = attempt.Load()
+			if err := ctx.Err(); err != nil {
+				return nil, err
+			}
+		} else {
+			n = attempt.Add(1)
+		}
+		remote := addrs[(n-1)%uint32(len(addrs))]
 		c, err := dialOne(ctx, cm, remote, cfg.EdgeIP)
 		if err != nil {
-			if len(addrs) > 1 {
+			if len(addrs) > 1 && kind != connData {
 				logf("debug", "dial %s failed, will try the next address: %v", remote, err)
 			}
 			return nil, err

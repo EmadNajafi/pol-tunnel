@@ -40,7 +40,8 @@ type closeWriter interface{ CloseWrite() error }
 
 var bufPool = sync.Pool{New: func() any { b := make([]byte, 32*1024); return &b }}
 
-// pipe copies both ways with proper half-close, then closes both ends. A read
+// pipe copies both ways between a, the side the user is on, and b, the side
+// the service is on, with proper half-close, then closes both ends. A read
 // that ends in anything but a normal end of file, or a failed write, resets
 // both ends instead, so a cut transfer never looks like a finished one.
 func pipe(a, b io.ReadWriteCloser, st *Stat) {
@@ -63,6 +64,24 @@ func pipe(a, b io.ReadWriteCloser, st *Stat) {
 			resetConn(a)
 			resetConn(b)
 		})
+	}
+	// Once the user's side (a) has sent its last byte nothing reads from it any
+	// more, so nobody notices when the user goes away for good. With a service
+	// that does not close then, the pair stayed open (memory and two sockets on
+	// each server) for as long as the service did.
+	// Only that side is looked at. A service that answered and closed is gone
+	// too, while its answer may still be on the way to a slow user.
+	var over atomic.Bool
+	every := goneCheck
+	var check func()
+	check = func() {
+		switch {
+		case over.Load():
+		case peerGone(a):
+			fail()
+		default:
+			time.AfterFunc(every, check)
+		}
 	}
 	cp := func(dst, src io.ReadWriteCloser, counter *atomic.Int64) {
 		defer wg.Done()
@@ -94,6 +113,9 @@ func pipe(a, b io.ReadWriteCloser, st *Stat) {
 			dst.Close()
 			src.Close()
 		}
+		if src == a {
+			time.AfterFunc(every, check)
+		}
 	}
 	var in, out *atomic.Int64
 	if st != nil {
@@ -102,6 +124,8 @@ func pipe(a, b io.ReadWriteCloser, st *Stat) {
 	go cp(b, a, in)  // visitor -> tunnel
 	go cp(a, b, out) // tunnel -> visitor
 	wg.Wait()
+	over.Store(true)
+	once.Do(func() {}) // from here on a late check changes nothing
 	if failed {
 		return // resetConn owns both ends (it may still be delivering a tail)
 	}

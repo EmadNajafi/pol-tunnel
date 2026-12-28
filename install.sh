@@ -22,7 +22,6 @@ BIN="/usr/local/bin/pol"
 MGR="/usr/local/bin/poltunnel"
 CFGDIR="/etc/pol"
 VERSION_TAG="latest"
-RAW_URL="https://raw.githubusercontent.com/$REPO/main/install.sh"
 # The same script, attached to every release. It comes from github.com, which
 # is reachable from networks that block raw.githubusercontent.com (Iran).
 REL_URL="https://github.com/$REPO/releases/latest/download/install.sh"
@@ -30,7 +29,7 @@ REL_URL="https://github.com/$REPO/releases/latest/download/install.sh"
 # Downloads with timeouts, so a slow or blocked network fails with a message
 # instead of hanging the installer (which looks like a freeze). The connect
 # timeout covers the TLS handshake too, where a filtered host usually stalls.
-curl_dl() { curl -fsSL --connect-timeout 15 --max-time 180 "$@"; }
+curl_dl() { curl --proto '=https' -fsSL --connect-timeout 15 --max-time 180 "$@"; }
 
 # latest_tag prints the newest release tag (e.g. v0.3.2), read from the
 # redirect of /releases/latest; empty when it cannot be told.
@@ -60,65 +59,73 @@ detect_arch() {
 }
 
 gen_token() {
-  if [ -x "$BIN" ]; then "$BIN" -gen-token; else openssl rand -hex 32; fi
+  local t
+  if [ -x "$BIN" ]; then t="$("$BIN" -gen-token)" || return 1; else t="$(openssl rand -hex 32)" || return 1; fi
+  if ! [[ "$t" =~ ^[0-9a-f]{64}$ ]]; then err "could not make a token"; return 1; fi
+  printf '%s\n' "$t"
 }
 
 # ---------- install / update ----------
-do_install() {
-  local arch base url tmp sums want got tag cur skip=""
-  arch="$(detect_arch)"
+
+# verify_asset <SHA256SUMS> <name> <file> — the file is exactly the released one
+verify_asset() {
+  local want got
+  want="$(awk -v f="$2" '$2==f || $2=="*"f {print $1}' "$1")"
+  got="$(sha256sum "$3" | awk '{print $1}')"
+  [[ "$want" =~ ^[0-9a-f]{64}$ ]] && [ "$want" = "$got" ]
+}
+
+# do_install brings pol and the `poltunnel` menu to the newest release. Both are
+# downloaded and checked before either is replaced, so a download that fails or
+# is damaged changes nothing, and the menu always fits the program. Everything
+# comes from github.com (raw.githubusercontent.com is blocked in Iran).
+# Runs in a subshell, so its temporary files go away however it ends.
+do_install() (
+  local arch base sums="" menu="" tmp="" new=""
+  arch="$(detect_arch)" || return 1
   if [ "$VERSION_TAG" = latest ]; then
     base="https://github.com/$REPO/releases/latest/download"
   else
     base="https://github.com/$REPO/releases/download/$VERSION_TAG"
   fi
-  sums="$(mktemp)"
-  # the release's SHA256SUMS (catches truncated/corrupted downloads)
-  curl_dl "$base/SHA256SUMS" -o "$sums" 2>/dev/null || : > "$sums"
-
-  # already the newest release? then only the menu is refreshed
-  if [ "$VERSION_TAG" = latest ] && [ -x "$BIN" ]; then
-    tag="$(latest_tag)"
-    cur="$("$BIN" -version 2>/dev/null | awk '{print $2}')"
-    if [ -n "$tag" ] && [ "v$cur" = "$tag" ]; then
-      ok "pol is up to date ($tag)"
-      skip=1
-    fi
+  trap 'rm -f -- "$sums" "$menu" "$tmp"' EXIT
+  sums="$(mktemp)" || return 1
+  # next to their targets: same filesystem (the replace is atomic, safe while
+  # a service or this very menu runs the old one), and not on a noexec /tmp
+  menu="$(mktemp "$MGR.XXXXXX")" || return 1
+  if ! curl_dl "$base/SHA256SUMS" -o "$sums" || ! curl_dl "$base/install.sh" -o "$menu"; then
+    err "download failed from github.com (timed out or unreachable) — nothing was changed"; return 1
   fi
-
-  if [ -z "$skip" ]; then
-    url="$base/pol-linux-$arch"
+  if ! verify_asset "$sums" install.sh "$menu" || ! bash -n "$menu" 2>/dev/null; then
+    err "the downloaded menu does not match the release's checksum — nothing was changed"; return 1
+  fi
+  if [ -x "$BIN" ] && verify_asset "$sums" "pol-linux-$arch" "$BIN"; then
+    ok "pol is up to date ($("$BIN" -version))"
+  else
     say "downloading pol ($arch) ..."
-    # temp file next to the target: same filesystem, and not on a noexec /tmp
-    tmp="$(mktemp "$BIN.XXXXXX")"
-    if ! curl_dl "$url" -o "$tmp"; then
-      err "download failed from $url (timed out or unreachable)"
-      rm -f "$tmp" "$sums"; return 1
+    tmp="$(mktemp "$BIN.XXXXXX")" || return 1
+    if ! curl_dl "$base/pol-linux-$arch" -o "$tmp"; then
+      err "download failed from $base/pol-linux-$arch — nothing was changed"; return 1
     fi
-    if [ -s "$sums" ]; then
-      want="$(awk -v f="pol-linux-$arch" '$2==f || $2=="*"f {print $1}' "$sums")"
-      got="$(sha256sum "$tmp" | awk '{print $1}')"
-      if [ -z "$want" ] || [ "$want" != "$got" ]; then
-        err "checksum mismatch for pol-linux-$arch (expected ${want:-none}, got $got) — not installing"
-        rm -f "$tmp" "$sums"; return 1
-      fi
-      ok "checksum verified"
-    else
-      warn "this release has no SHA256SUMS; skipping checksum verification"
+    if ! verify_asset "$sums" "pol-linux-$arch" "$tmp"; then
+      err "the downloaded pol does not match the release's checksum — nothing was changed"; return 1
     fi
     chmod 0755 "$tmp"
     if ! "$tmp" -version >/dev/null 2>&1; then
-      err "downloaded file is not a working pol binary — not installing"
-      rm -f "$tmp" "$sums"; return 1
+      err "the downloaded pol does not run on this server — nothing was changed"; return 1
     fi
-    mv -f "$tmp" "$BIN"   # atomic replace, safe while a service runs the old one
-    ok "installed $("$BIN" -version) at $BIN"
+    new=1
   fi
-  mkdir -p "$CFGDIR"
-  install_menu "$base" "$sums"
-  rm -f "$sums"
+  chmod 0755 "$menu"
+  if [ -n "$new" ]; then
+    mv -f "$tmp" "$BIN" || return 1
+    ok "installed $("$BIN" -version) at $BIN (checksum verified)"
+  fi
+  mv -f "$menu" "$MGR" || return 1
+  ok "menu command installed — just run:  poltunnel"
+  mkdir -p "$CFGDIR" || return 1
   restart_stale_tunnels
-}
+)
 
 # stale_tunnels prints the tunnels whose running process still executes a pol
 # binary that has since been replaced (the kernel marks its exe "(deleted)").
@@ -158,32 +165,6 @@ next_web_port() {
   local p=2060
   while grep -qsE "^web_port *= *$p\$" "$CFGDIR"/*.toml 2>/dev/null; do p=$((p + 1)); done
   printf '%s' "$p"
-}
-
-# install_menu installs this manager as the `poltunnel` command. It tries the
-# copy attached to the release first (github.com, checked against
-# SHA256SUMS), then raw.githubusercontent.com, which some networks (Iran)
-# block — that download used to have no timeout and froze the update.
-# The replace is atomic, so it is safe even when the running menu is
-# /usr/local/bin/poltunnel itself.
-install_menu() {
-  local base=$1 sums=$2 src want got
-  for src in "$base/install.sh" "$RAW_URL"; do
-    rm -f "$MGR.new"
-    curl_dl "$src" -o "$MGR.new" 2>/dev/null || continue
-    # a real copy of this script, not an error page or a truncated download
-    [ "$(head -c 19 "$MGR.new")" = "#!/usr/bin/env bash" ] && bash -n "$MGR.new" 2>/dev/null || continue
-    if [ "$src" = "$base/install.sh" ] && [ -s "$sums" ]; then
-      want="$(awk '$2=="install.sh" || $2=="*install.sh" {print $1}' "$sums")"
-      got="$(sha256sum "$MGR.new" | awk '{print $1}')"
-      [ -n "$want" ] && [ "$want" != "$got" ] && continue
-    fi
-    chmod 0755 "$MGR.new"; mv -f "$MGR.new" "$MGR"
-    ok "menu command installed — just run:  poltunnel"
-    return 0
-  done
-  rm -f "$MGR.new"
-  warn "could not update the 'poltunnel' menu (download timed out or blocked); pol itself is fine"
 }
 
 ensure_installed() { [ -x "$BIN" ] || { warn "pol is not installed yet"; do_install; }; }
@@ -347,7 +328,7 @@ v_ipv4() {
   err "enter an IPv4 address, for example 10.200.0.1"; return 1
 }
 v_token() {
-  if [[ "$1" =~ ^[A-Za-z0-9._~+/=-]{8,}$ ]]; then return 0; fi
+  if [ "${1,,}" != change_me ] && [[ "$1" =~ ^[A-Za-z0-9._~+/=-]{8,}$ ]]; then return 0; fi
   err "paste the token from the server (at least 8 characters, no spaces or quotes)"; return 1
 }
 v_new_name() {
@@ -603,7 +584,7 @@ create_reverse_server() {
   kv "public" "${ports[*]}  ($(if [ "$udp" = true ]; then printf 'TCP and UDP'; else printf 'TCP only'; fi))"; kv profile "$perf"; kv encryption "$enc"
   confirm_create || return 1
 
-  token="$(gen_token)"
+  token="$(gen_token)" || return 1
   f="$CFGDIR/$name.toml"
   {
     echo "[server]"
@@ -694,12 +675,14 @@ direct_tunnels() {
 }
 
 # the first 10.200.N.x that no tunnel and no interface of this server uses:
-# every Kharej server needs a pair of addresses of its own
+# every Kharej server needs a pair of addresses of its own. One that another
+# tunnel's ports still name counts as used: a new server given that address
+# would receive those users.
 next_tunnel_net() {
   local i=0
   while [ $i -lt 254 ]; do
-    if ! grep -qsE "^(local_ip|peer_ip) *= *\"10\\.200\\.$i\\." "$CFGDIR"/*.toml 2>/dev/null &&
-      ! ip -4 -o addr show 2>/dev/null | grep -qF " 10.200.$i."; then break; fi
+    if ! grep -qsE "^[[:space:]]*(local_ip|peer_ip)[[:space:]]*=[[:space:]]*\"10\\.200\\.$i\\.|[=|][[:space:]]*10\\.200\\.$i\\.[0-9]+:" "$CFGDIR"/*.toml 2>/dev/null &&
+      ! ip -4 -o addr show 2>/dev/null | grep -F " 10.200.$i." >/dev/null; then break; fi
     i=$((i + 1))
   done
   printf '10.200.%d' "$i"
@@ -866,16 +849,39 @@ set_direct_ports() {
   ok "'$n' was restarted with the new ports"
 }
 
-# note_shared <peer ip of a deleted tunnel> — other tunnels that still send users to it
-note_shared() {
+# shared_with <peer ip> [tunnel to leave out] — the tunnels whose public ports send users there
+shared_with() {
   local n
   if [ -z "$1" ]; then return 0; fi
   for n in $(direct_tunnels server); do
-    if list_ports "$CFGDIR/$n.toml" | grep -qF "$1:"; then
-      warn "the tunnel '$n' still shares a port with the deleted one — open '$n' and use Public ports to enter its list again"
-      pause
-    fi
+    if [ "$n" != "${2:-}" ] && list_ports "$CFGDIR/$n.toml" | grep -E "[=|]${1//./\\.}:" >/dev/null; then printf '%s\n' "$n"; fi
   done
+}
+
+# unshare_peer <peer ip of a deleted tunnel> — takes it out of the ports other tunnels share with it
+unshare_peer() {
+  local n f e t rhs old list
+  for n in $(shared_with "$1"); do
+    f="$CFGDIR/$n.toml"; list=()
+    while read -r e; do
+      if [[ "$e" == *=* ]]; then
+        rhs=""; IFS='|' read -ra old <<<"${e#*=}"
+        for t in "${old[@]}"; do if [ "${t%:*}" != "$1" ]; then rhs+="${rhs:+|}$t"; fi; done
+        if [ -z "$rhs" ]; then continue; fi
+        e="${e%%=*}=$rhs"
+      fi
+      list+=("$e")
+    done < <(list_ports "$f")
+    if [ ${#list[@]} -gt 0 ]; then set_key "$f" ports "$(toml_ports "${list[@]}")"; else set_key "$f" ports ""; fi
+    if systemctl restart "pol-$n.service"; then ok "'$n' no longer sends users to it ('$n' was restarted)"; else err "restarting '$n' failed"; fi
+  done
+}
+
+v_tunnel_ip() {
+  local n
+  v_ipv4 "$1" || return 1
+  n="$(shared_with "$1")"; n="${n%%$'\n'*}"
+  if [ -n "$n" ]; then err "the public ports of tunnel '$n' still send users to $1 — take another address, or change them first"; return 1; fi
 }
 
 # set_fec <tunnel> — lost-packet recovery on or off; the other server follows
@@ -934,12 +940,12 @@ create_direct() {
   fi
   ask name "tunnel name" "$(default_name l3)" v_new_direct_name || return 1
   if [ "$role" = server ]; then
-    ask lip "this side's tunnel IP" "$net.1" v_ipv4 || return 1
-    ask pip "the other side's tunnel IP" "$net.2" v_ipv4 || return 1
+    ask lip "this side's tunnel IP" "$net.1" v_tunnel_ip || return 1
+    ask pip "the other side's tunnel IP" "$net.2" v_tunnel_ip || return 1
   else
     warn "enter the two tunnel IPs exactly as the Iran server shows them (its second tunnel uses 10.200.1.x, the third 10.200.2.x) — with other ones the tunnel connects but carries nothing"
-    ask lip "this side's tunnel IP" "$net.2" v_ipv4 || return 1
-    ask pip "the other side's tunnel IP" "$net.1" v_ipv4 || return 1
+    ask lip "this side's tunnel IP" "$net.2" v_tunnel_ip || return 1
+    ask pip "the other side's tunnel IP" "$net.1" v_tunnel_ip || return 1
   fi
   step "Carrier" "— how this side's packets look on the wire (all but udp need root)"
   choose car 1 \
@@ -977,7 +983,7 @@ create_direct() {
   confirm_create || return 1
 
   if [ "$role" = server ]; then
-    token="$(gen_token)"
+    token="$(gen_token)" || return 1
     case "$car" in
       pck | sni) warn "allow inbound TCP on ports $addr-$((addr + paths - 1)) in this server's firewall" ;;
       icmp) warn "allow inbound ICMP (echo) in this server's firewall" ;;
@@ -1006,6 +1012,7 @@ create_from_code() {
     if [ "$(code_field "$body" v)" = 1 ] && [ -n "$(code_field "$body" a)" ] && [ -n "$(code_field "$body" tk)" ]; then break; fi
     err "that is not a complete join code — it starts with $JOIN_PREFIX; copy all of it (Enter to cancel)"
   done
+  if ! v_token "$(code_field "$body" tk)"; then return 1; fi
   kind="$(code_field "$body" k)"; addr="$(code_field "$body" a)"; token="$(code_field "$body" tk)"
   # the code decides the type; say so when it is not the one picked on the way here
   if [ "$want" = reverse ] && [ "$kind" = d ]; then warn "this code is for a direct tunnel — creating that"; fi
@@ -1078,7 +1085,7 @@ kind_label() {
 # In both types the Iran server listens and the Kharej server connects to it,
 # so the Kharej side never needs an open inbound port.
 do_create() {
-  ensure_installed
+  ensure_installed || return 1
   local type side how=manual
   page "New tunnel" "step 1 — the type"
   choose type 1 \
@@ -1169,6 +1176,8 @@ live_logs() {
 confirm_delete() {
   local n=$1 a
   warn "this stops and removes the tunnel '$n' and its config"
+  a="$(shared_with "$(cfg_get "$CFGDIR/$n.toml" peer_ip)" "$n" | tr '\n' ' ')"
+  if [ -n "$a" ]; then hint "it shares a public port with: $a— that tunnel will be restarted without it"; fi
   read -rp "  type the tunnel's name to confirm: " a || a=""
   if [ "$a" = "$n" ]; then return 0; fi
   say "cancelled — nothing was removed"
@@ -1216,6 +1225,9 @@ draw_tunnel() {
   if [ -n "$ST_JSON" ]; then
     if [ -n "$(json_list "$ST_JSON" ports_down)" ]; then
       kv "not open" "${C_YEL}$(json_list "$ST_JSON" ports_down)  — probably used by another program; tried again every 5 s${C_RESET}"
+    fi
+    if [ "$(json_bool "$ST_JSON" encryption_differs)" = true ]; then
+      kv encryption "${C_YEL}NOT encrypted: only one of the two servers has encryption = true${C_RESET}"
     fi
     up="$(json_num "$ST_JSON" uptime_sec)"
     kv uptime "$(fmt_dur "${up:-0}")"
@@ -1271,7 +1283,7 @@ tunnel_screen() {
       ports) run_action set_direct_ports "$n" ;;
       fec) run_action set_fec "$n" ;;
       join) run_action show_join "$n" ;;
-      delete) if confirm_delete "$n"; then a="$(cfg_get "$CFGDIR/$n.toml" peer_ip)"; remove_tunnel "$n"; ok "tunnel '$n' deleted"; note_shared "$a"; sleep 1; return 0; else sleep 1; fi ;;
+      delete) if confirm_delete "$n"; then a="$(cfg_get "$CFGDIR/$n.toml" peer_ip)"; remove_tunnel "$n"; ok "tunnel '$n' deleted"; unshare_peer "$a"; sleep 1; return 0; else sleep 1; fi ;;
       *) if [ -n "$a" ]; then err "choose a number from the list"; sleep 1; fi ;;
     esac
   done
@@ -1279,7 +1291,7 @@ tunnel_screen() {
 
 # ---- tools ----
 do_conntest() {
-  ensure_installed
+  ensure_installed || return 1
   local c
   section "Connection Test"
   hint "Runs every kind of tunnel between this server and another for real, and shows"
@@ -1481,6 +1493,9 @@ main() {
     *)
       say "${C_B}checking for updates ...${C_RESET}"
       if do_install; then
+        # go on in the installed menu: this copy may be newer than the release,
+        # and offer things the released program does not know yet
+        if [ -x "$MGR" ]; then exec "$MGR"; fi
         NOTICE="${C_GRN}✓${C_RESET} up to date: $("$BIN" -version 2>/dev/null)"
       else
         NOTICE="${C_YEL}!${C_RESET} automatic update failed (see above) — choose 4 to retry"

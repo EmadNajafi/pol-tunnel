@@ -373,6 +373,33 @@ func checkTypes(t tomlTable) error {
 	return nil
 }
 
+// configWarnings lists settings that work but should not be left as they are.
+func configWarnings(cfg *Config) []string {
+	var out []string
+	tokens := map[string]bool{}
+	if cfg.Server != nil {
+		tokens[cfg.Server.Token] = true
+		if (cfg.Server.TLSCert == "") != (cfg.Server.TLSKey == "") {
+			out = append(out, "only one of tls_cert and tls_key is set, so neither is used: a self-signed certificate takes their place")
+		}
+	}
+	if c := cfg.Client; c != nil {
+		tokens[c.Token] = true
+		if strings.HasPrefix(c.Transport, "wss") && c.TLSInsecure && !c.Encryption {
+			out = append(out, "wss accepts any certificate here (tls_insecure) and encryption is off: someone on the route could read the tunnel — set encryption = true on both servers")
+		}
+	}
+	if cfg.Direct != nil {
+		tokens[cfg.Direct.Token] = true
+	}
+	for t := range tokens {
+		if strings.EqualFold(strings.TrimSpace(t), "CHANGE_ME") {
+			out = append(out, "the token is still the example's, which everybody knows: make one with \"pol -gen-token\" and put it on both servers")
+		}
+	}
+	return out
+}
+
 func LoadConfig(path string) (*Config, error) {
 	t, err := parseTOML(path)
 	if err != nil {
@@ -391,6 +418,10 @@ func LoadConfig(path string) (*Config, error) {
 		sc.SpoofSource = sec.str("spoof_source", "")
 		if p, ok := sec["ports"].([]string); ok {
 			sc.Ports = p
+		}
+		// -check and startup must reject the same invalid mappings
+		if _, err := ParsePorts(sc.Ports); err != nil {
+			return nil, err
 		}
 		cfg.Server = sc
 	}

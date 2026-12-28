@@ -47,17 +47,28 @@ func tcpUnsent(c *net.TCPConn) int {
 // tcpStalled reports whether the kernel is retransmitting the same data over
 // and over: at least two timeouts in a row without an acknowledgement.
 func tcpStalled(c *net.TCPConn) bool {
-	var info syscall.TCPInfo
-	stalled := false
+	info, ok := tcpInfo(c)
+	return ok && info.Retransmits >= 2
+}
+
+// tcpClosed reports whether the connection is over for the kernel: it was
+// reset, or its other end stopped answering.
+func tcpClosed(c *net.TCPConn) bool {
+	const stateClose = 7 // TCP_CLOSE
+	info, ok := tcpInfo(c)
+	return ok && info.State == stateClose
+}
+
+func tcpInfo(c *net.TCPConn) (info syscall.TCPInfo, ok bool) {
 	if rc, err := c.SyscallConn(); err == nil {
 		rc.Control(func(fd uintptr) {
 			size := uint32(unsafe.Sizeof(info))
 			_, _, errno := syscall.Syscall6(syscall.SYS_GETSOCKOPT, fd, syscall.IPPROTO_TCP, syscall.TCP_INFO,
 				uintptr(unsafe.Pointer(&info)), uintptr(unsafe.Pointer(&size)), 0)
-			stalled = errno == 0 && info.Retransmits >= 2
+			ok = errno == 0
 		})
 	}
-	return stalled
+	return info, ok
 }
 
 // setCongestion picks the TCP congestion control of one socket. For root the

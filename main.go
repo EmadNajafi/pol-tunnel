@@ -34,7 +34,9 @@ func main() {
 	}
 	if *genToken {
 		b := make([]byte, 32)
-		rand.Read(b)
+		if _, err := rand.Read(b); err != nil {
+			log.Fatal(err)
+		}
 		fmt.Println(hex.EncodeToString(b))
 		return
 	}
@@ -76,6 +78,10 @@ func main() {
 	if err != nil {
 		fmt.Fprintln(os.Stderr, "config:", err)
 		os.Exit(1)
+	}
+
+	for _, w := range configWarnings(cfg) {
+		logf("warn", "%s", w)
 	}
 
 	if cfg.Server != nil || cfg.Client != nil {
