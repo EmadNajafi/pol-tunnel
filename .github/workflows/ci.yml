@@ -9,7 +9,12 @@ permissions:
 
 jobs:
   test:
-    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false # one processor failing says nothing about the other
+      matrix:
+        # the two kinds of server pol is released for
+        os: [ubuntu-latest, ubuntu-24.04-arm]
+    runs-on: ${{ matrix.os }}
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@v4
@@ -32,3 +37,8 @@ jobs:
           done
       - name: install.sh syntax
         run: bash -n install.sh
+      - name: Every tunnel for real (needs root)
+        run: |
+          CGO_ENABLED=0 go build -trimpath -o pol .
+          bash -n .github/tunnels.sh
+          sudo bash .github/tunnels.sh ./pol
