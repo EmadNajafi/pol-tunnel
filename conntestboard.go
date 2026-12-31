@@ -24,6 +24,8 @@ var ctNames = map[string]string{
 	"tcp": "TCP", "tcpmux": "TCP MUX", "ws": "WS", "wsmux": "WS MUX", "wss": "WSS", "wssmux": "WSS MUX",
 	"spoof": "SPOOF (UDP)", "spoofmux": "SPOOF MUX",
 	"udp": "L3 / UDP", "pck": "L3 / TCP (pck)", "sni": "L3 / TCP (sni)", "icmp": "L3 / ICMP",
+	"gre": "L3 / GRE", "grekey": "L3 / GRE + key", "gretap": "L3 / GRETAP", "ipip": "L3 / IPIP",
+	"fou": "L3 / GRE in UDP", "gue": "L3 / GUE in UDP", "gre6": "L3 / GRE on IPv6",
 	"iran→kharej": "Iran→Kharej", "kharej→iran": "Kharej→Iran",
 }
 

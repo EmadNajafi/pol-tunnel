@@ -13,6 +13,7 @@ import (
 //     of outgoing packets through a raw sender; it still receives on the socket).
 //   - pck / sni:  raw TCP segments with no socket or connection (Linux, root).
 //   - icmp:       ICMP echo messages (Linux, root).
+//   - gre, grekey, gretap, ipip, gre6, fou, gue: see gre.go.
 //
 // For the icmp carrier the port field of an address is the ICMP identifier.
 type pathIO interface {
@@ -79,7 +80,7 @@ func udpPaths(cfg *DirectConfig, socks []*net.UDPConn) ([]*directPath, error) {
 // and a cleanup func to run on shutdown (e.g. removing a firewall rule).
 func openDirectPaths(cfg *DirectConfig) ([]*directPath, []*net.UDPAddr, func(), error) {
 	switch cfg.Carrier {
-	case "udp", "spoof":
+	case "udp", "spoof", "fou", "gue":
 		socks, peers, err := openDirectSockets(cfg)
 		if err != nil {
 			return nil, nil, nil, err
@@ -91,8 +92,13 @@ func openDirectPaths(cfg *DirectConfig) ([]*directPath, []*net.UDPAddr, func(), 
 			}
 			return nil, nil, nil, err
 		}
+		if cfg.Carrier == "fou" || cfg.Carrier == "gue" {
+			for _, p := range paths {
+				p.io = &greUDP{p.io.(*udpIO), newGRECodec(cfg.Carrier, 0, cfg.LocalIP, cfg.PeerIP)}
+			}
+		}
 		return paths, peers, func() {}, nil
-	case "pck", "sni", "icmp":
+	case "pck", "sni", "icmp", "gre", "grekey", "gretap", "ipip", "gre6":
 		return newRawPaths(cfg) // Linux only (carrier_linux.go / carrier_other.go)
 	default:
 		return nil, nil, nil, fmt.Errorf("direct: unknown carrier %q", cfg.Carrier)
@@ -123,13 +129,25 @@ func rawPeers(cfg *DirectConfig) ([]*net.UDPAddr, int, error) {
 			if err != nil || len(ips) == 0 {
 				return nil, 0, fmt.Errorf("direct: cannot resolve %q: %v", host, err)
 			}
-			ip = ips[0]
+			for _, x := range ips { // the first of the family this carrier uses
+				if (x.To4() == nil) == (cfg.Carrier == "gre6") {
+					ip = x
+					break
+				}
+			}
+			if ip == nil {
+				ip = ips[0]
+			}
 		}
-		if ip.To4() == nil {
-			return nil, 0, fmt.Errorf("direct: raw carriers need an IPv4 peer, got %v", ip)
+		if cfg.Carrier == "gre6" {
+			if ip.To4() != nil {
+				return nil, 0, fmt.Errorf("direct: carrier gre6 needs the server's IPv6 address, got %v", ip)
+			}
+		} else if ip = ip.To4(); ip == nil {
+			return nil, 0, fmt.Errorf("direct: carrier %s needs the server's IPv4 address, got %q", cfg.Carrier, host)
 		}
 		for i := range peers {
-			peers[i] = &net.UDPAddr{IP: ip.To4(), Port: base + i}
+			peers[i] = &net.UDPAddr{IP: ip, Port: base + i}
 		}
 	}
 	return peers, base, nil

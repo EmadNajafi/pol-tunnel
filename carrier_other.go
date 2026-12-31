@@ -7,7 +7,7 @@ import (
 	"net"
 )
 
-// newRawPaths: the pck, sni and icmp carriers build raw packets and need a raw
+// newRawPaths: the pck, sni, icmp and most GRE carriers build raw packets and need a raw
 // socket, so they run only on Linux as root. Elsewhere pol still compiles and
 // the udp carrier works.
 func newRawPaths(cfg *DirectConfig) ([]*directPath, []*net.UDPAddr, func(), error) {
