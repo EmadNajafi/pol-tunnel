@@ -71,3 +71,30 @@ func TestInstallerSharedServers(t *testing.T) {
 		[ "$(next_tunnel_net)" = 10.200.1 ] || fail "the address was not freed"
 	`)
 }
+
+// The menu can make a tunnel over IPv6, and one where the Iran server connects
+// out; the join code carries either to the Kharej server.
+func TestInstallerIPv6AndIranDials(t *testing.T) {
+	runInstaller(t, `
+		public_ip() { echo 203.0.113.9; }; public_ip6() { echo 2001:db8::9; }; is_private_ip() { return 1; }
+		write_service() { :; }; ss() { :; }; gen_token() { printf '%064d\n' 7; }
+		has() { grep -qxF -- "$2" "$1" || fail "$1 lacks: $2 -- $(cat "$1")"; }
+		code() { grep -oE 'pol://j\.[A-Za-z0-9_-]+' | tail -1; }
+		mkdir iran kharej; here=$PWD
+		both() { # name, answers on the Iran server
+			CFGDIR=$here/iran; c=$(create_direct server <<<"$2" | code); [ -n "$c" ] || fail "$1: no code"
+			CFGDIR=$here/kharej; create_from_code direct <<<"$c"$'\n'"$1"$'\ny\n' >/dev/null
+		}
+		both a $'1\na\n\n\n1\n\ny\n\n\n8443=443\n\n1\nn\ny\n2\n'
+		has iran/a.toml 'role = "server"'; has kharej/a.toml 'remote_addr = "[2001:db8::9]:3090"'
+		both b $'2\nb\n\n\n1\n\ny\n2001:db8::2\n3095\n9443=443\n\n1\nn\ny\n'
+		has iran/b.toml 'role = "client"'; has iran/b.toml 'side = "iran"'; has iran/b.toml 'remote_addr = "[2001:db8::2]:3095"'
+		has kharej/b.toml 'role = "server"'; has kharej/b.toml 'bind_addr = "0.0.0.0:3095"'; has kharej/b.toml 'side = "kharej"'
+		[ "$(tunnel_kind iran/b.toml)/$(tunnel_kind kharej/b.toml)" = "direct server/direct client" ] || fail "sides are mixed up"
+		CFGDIR=$here/iran; [ "$(next_direct_port 1)" = 3091 ] || fail "next port $(next_direct_port 1)"
+		# written by hand, without "side": the end with public ports is the Iran one
+		sed -i /^side/d iran/b.toml; [ "$(tunnel_kind iran/b.toml)" = "direct server" ] || fail "a hand-written one is taken for Kharej"
+		if host_fits 192.0.2.1 6 || host_fits 2001:db8::1 4; then fail "wrong address family accepted"; fi
+		host_fits a.example 6 && host_fits a.example 4 || fail "a name was refused"
+	`)
+}

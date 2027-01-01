@@ -254,6 +254,14 @@ func newRawPaths(cfg *DirectConfig) ([]*directPath, []*net.UDPAddr, func(), erro
 				raw: raw, id: uint16(base + i), sendType: sendType, recvType: recvType,
 			}})
 		}
+	case "gre", "grekey", "gretap", "ipip", "gre6":
+		for i := 0; i < cfg.Paths; i++ {
+			io, err := openGREPath(cfg, uint16(base+i))
+			if err != nil {
+				return fail(err)
+			}
+			paths = append(paths, &directPath{idx: i, io: io})
+		}
 	default:
 		return nil, nil, nil, fmt.Errorf("direct: %q is not a raw carrier", cfg.Carrier)
 	}

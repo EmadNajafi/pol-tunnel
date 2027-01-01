@@ -80,7 +80,24 @@ var ctReverse = []string{"tcp", "tcpmux", "ws", "wsmux", "wss", "wssmux", "spoof
 // forged source — is the one the bidirectional IP Spoof rows already answer,
 // and a direct spoof tunnel would need the server to know the client's real IP
 // before the client connects.
-var ctDirectCarriers = []string{"udp", "pck", "sni", "icmp"}
+var ctDirectCarriers = []string{"udp", "pck", "sni", "icmp", "gre", "grekey", "gretap", "ipip", "fou", "gue", "gre6"}
+
+// ctWrongFamily says why a direct carrier cannot run towards host, an address
+// of the other IP version; "" when it can, or when host is a name.
+func ctWrongFamily(carrier, host string) string {
+	ip := net.ParseIP(host)
+	switch {
+	case ip == nil:
+		return ""
+	case carrier == "gre6":
+		if ip.To4() != nil {
+			return "needs IPv6: start the test with this server's IPv6 address"
+		}
+	case carrier != "udp" && carrier != "fou" && carrier != "gue" && ip.To4() == nil:
+		return "IPv4 only, and this test runs over IPv6"
+	}
+	return ""
+}
 
 // ctSNIDomain is the decoy name the sni carrier's ClientHello uses during a test.
 const ctSNIDomain = "www.cloudflare.com"
@@ -207,7 +224,7 @@ func ctMAC(secret []byte, nonce, line string) string {
 
 type ctCase struct {
 	Kind string `json:"k"` // reverse | direct
-	Tr   string `json:"t"` // reverse: transport; direct: carrier (udp/pck/sni/icmp)
+	Tr   string `json:"t"` // reverse: transport; direct: carrier
 	Port int    `json:"p"` // reverse: the tunnel port on Iran; direct: its base port
 	L3   *ctL3  `json:"l3,omitempty"`
 	Tun  string `json:"tn,omitempty"` // direct: the TUN interface name
@@ -727,6 +744,8 @@ func startCTIran(o ctIranOptions) (*ctIran, error) {
 			direct.skip = "not selected"
 		case !ctCanDirect():
 			direct.skip = "needs root on Linux (this server)"
+		case ctWrongFamily(car, o.Host) != "":
+			direct.skip = ctWrongFamily(car, o.Host)
 		default:
 			direct.Port = ctPickPort(used)
 			a, b := ctFreeL3(l3Taken)

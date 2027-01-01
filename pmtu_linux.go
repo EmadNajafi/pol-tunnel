@@ -39,9 +39,14 @@ func setPMTUProbe(c *net.UDPConn, on bool) error {
 				}
 			}
 			serr = syscall.SetsockoptInt(int(fd), syscall.IPPROTO_IP, syscall.IP_MTU_DISCOVER, ipPMTUDiscProbe)
+			// The socket serves both IP versions. Without this a probe too large
+			// for IPv6 left in fragments, arrived, and the MTU came out so large
+			// that every full packet was sent in two. (Fails on an IPv4 socket.)
+			syscall.SetsockoptInt(int(fd), syscall.IPPROTO_IPV6, ipv6MTUDiscover, ipv6PMTUDiscProbe)
 			return
 		}
 		serr = syscall.SetsockoptInt(int(fd), syscall.IPPROTO_IP, syscall.IP_MTU_DISCOVER, original.(int))
+		syscall.SetsockoptInt(int(fd), syscall.IPPROTO_IPV6, ipv6MTUDiscover, ipv6PMTUDiscWant)
 	})
 	if err != nil {
 		return err

@@ -26,6 +26,8 @@ import (
 //	pck    hand-built TCP segments, no socket and no connection (Linux + root)
 //	sni    pck preceded by a decoy TLS ClientHello naming an allowed domain
 //	icmp   ICMP echo-reply messages (Linux + root)
+//	gre, grekey, gretap, ipip, gre6, fou, gue
+//	       the shapes of the kernel's GRE family (gre.go); same on both sides
 //
 // paths = N spreads the tunnel over N UDP sockets on consecutive ports, one
 // inner flow per socket, so a per-flow rate limit on the route applies to
@@ -43,7 +45,7 @@ type DirectConfig struct {
 	PeerIP     string // the other side's tunnel IP
 	MTU        int    // interface MTU (the starting value when AutoMTU is on)
 
-	Carrier     string // udp (default), spoof, pck, sni or icmp
+	Carrier     string // udp (default), spoof, pck, sni, icmp or one of greCarriers
 	SpoofSource string // spoof: forge this source IPv4 on outgoing packets
 	SpoofPeerIP string // server: the client's real IPv4, needed when the client forges its source
 	SNIDomain   string // sni: the domain named in the decoy TLS ClientHello

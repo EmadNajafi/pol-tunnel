@@ -11,6 +11,7 @@ peer_ip  = "10.200.0.2"        # the other side's tunnel IP
 mtu = 1400                     # starting MTU; auto_mtu replaces it with the measured one
 
 carrier = "udp"                # this side's outgoing packets: udp | spoof | pck | sni | icmp (all but udp: Linux + root)
+                               # or the GRE family, the same on both sides: gre | grekey | gretap | ipip | fou | gue | gre6
 # spoof_source = "10.10.10.10" # carrier = "spoof": the source IP to forge (root, no BCP38 at the datacenter)
 # spoof_peer_ip = "CLIENT_IP"  # only if the CLIENT uses carrier = "spoof": its real IP (replies go here)
 # sni_domain = "www.cloudflare.com" # carrier = "sni": the domain named in the decoy TLS ClientHello

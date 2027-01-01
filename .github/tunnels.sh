@@ -22,6 +22,8 @@ ip netns add kharej
 ip link add c0 netns iran type veth peer name c1 netns kharej
 ip -n iran addr add 10.77.0.1/24 dev c0
 ip -n kharej addr add 10.77.0.2/24 dev c1
+ip -n iran addr add fd77::1/64 dev c0 nodad
+ip -n kharej addr add fd77::2/64 dev c1 nodad
 for n in iran kharej; do ip -n $n link set lo up; done
 ip -n iran link set c0 up
 ip -n kharej link set c1 up
@@ -67,7 +69,10 @@ encryption = true"
   printf '[client]\nremote_addr = "10.77.0.1:3080"\n%s\n' "$common" > kharej.toml
   check "reverse $t"
 done
-for carrier in udp pck sni icmp; do
+for c in udp pck sni icmp gre grekey gretap ipip fou gue gre6 udp/IPv6; do
+  carrier=${c%/*}
+  iran=10.77.0.1
+  case "$c" in gre6 | */IPv6) iran="[fd77::1]" ;; esac
   common="token = \"$token\"
 tun_name = \"pol0\"
 carrier = \"$carrier\"
@@ -75,7 +80,7 @@ fec_data = 10
 fec_parity = 3"
   if [ "$carrier" = sni ]; then common+=$'\n'"sni_domain = \"www.example.com\""; fi
   printf '[direct]\nrole = "server"\nbind_addr = "0.0.0.0:3090"\nlocal_ip = "10.200.0.1"\npeer_ip = "10.200.0.2"\nports = ["8000=9000"]\n%s\n' "$common" > iran.toml
-  printf '[direct]\nrole = "client"\nremote_addr = "10.77.0.1:3090"\nlocal_ip = "10.200.0.2"\npeer_ip = "10.200.0.1"\n%s\n' "$common" > kharej.toml
-  check "direct $carrier"
+  printf '[direct]\nrole = "client"\nremote_addr = "%s:3090"\nlocal_ip = "10.200.0.2"\npeer_ip = "10.200.0.1"\n%s\n' "$iran" "$common" > kharej.toml
+  check "direct $c"
 done
 exit $failed

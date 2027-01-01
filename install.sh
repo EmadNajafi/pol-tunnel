@@ -371,10 +371,18 @@ cfg_get() {
   esac
 }
 
+# In the menu "server" is the Iran side and "client" the Kharej side. In a direct
+# tunnel the Iran side may be the one that connects out; "side" in its config
+# (or, in one written by hand, public ports on the dialling end) says so.
 tunnel_kind() {
   if grep -q '^\[server\]' "$1" 2>/dev/null; then printf 'reverse server'
   elif grep -q '^\[client\]' "$1" 2>/dev/null; then printf 'reverse client'
-  elif grep -q '^\[direct\]' "$1" 2>/dev/null; then printf 'direct %s' "$(cfg_get "$1" role)"
+  elif grep -q '^\[direct\]' "$1" 2>/dev/null; then
+    case "$(cfg_get "$1" side)" in
+      iran) printf 'direct server' ;;
+      kharej) printf 'direct client' ;;
+      *) if [ -n "$(list_ports "$1")" ]; then printf 'direct server'; else printf 'direct %s' "$(cfg_get "$1" role)"; fi ;;
+    esac
   else printf 'unknown'; fi
 }
 
@@ -440,6 +448,7 @@ tunnel_state() {
 }
 
 public_ip() { ip route get 1.1.1.1 2>/dev/null | awk '{for (i = 1; i < NF; i++) if ($i == "src") { print $(i + 1); exit }}' || true; }
+public_ip6() { ip -6 route get 2606:4700:4700::1111 2>/dev/null | awk '{for (i = 1; i < NF; i++) if ($i == "src" && $(i + 1) !~ /^f[cde]/) { print $(i + 1); exit }}' || true; }
 is_private_ip() { [[ "$1" =~ ^(10\.|192\.168\.|172\.(1[6-9]|2[0-9]|3[01])\.|127\.|100\.(6[4-9]|[7-9][0-9]|1[01][0-9]|12[0-7])\.) ]]; }
 
 # ---- "is there a newer release?" without ever blocking the menu ----
@@ -472,9 +481,55 @@ code_decode() {
 }
 code_field() { printf '%s' "$1" | tr ';' '\n' | sed -n "s/^$2=//p" | head -1; }
 
+# carrier_family <direct carrier> — the IP version its packets need: 4, 6 or any
+carrier_family() { case "$1" in udp | fou | gue | "") printf any ;; gre6) printf 6 ;; *) printf 4 ;; esac; }
+tunnel_family() {
+  if grep -q '^\[direct\]' "$1"; then carrier_family "$(cfg_get "$1" carrier)"
+  elif [ -n "$(cfg_get "$1" spoof_source)" ]; then printf 4
+  else printf any; fi
+}
+# host_fits <host> <4|6|any> — a name always does, it can have both
+host_fits() {
+  case "$2" in
+    6) if [[ "$1" =~ ^[0-9.]+$ ]]; then err "this needs an IPv6 address"; return 1; fi ;;
+    4) if [[ "$1" == *:* ]]; then err "this needs an IPv4 address"; return 1; fi ;;
+  esac
+}
+bracket() { if [[ "$1" == *:* && "$1" != \[* ]]; then printf '[%s]' "$1"; else printf '%s' "$1"; fi; }
+
+# ask_own_address <var> <4|6|any> — how the other server reaches this one
+ask_own_address() {
+  local __v=$1 __fam=$2 __a4="" __a6="" __how=other __def="" __h
+  if [ "$__fam" != 6 ]; then __a4="$(public_ip)"; fi
+  if [ "$__fam" != 4 ]; then __a6="$(public_ip6)"; fi
+  if [ -n "$__a4" ] && is_private_ip "$__a4"; then
+    warn "$__a4 looks like a private address — the other server needs the public IP or domain"
+    __a4=""
+  fi
+  if [ -n "$__a4" ] && [ -n "$__a6" ]; then
+    step "IPv4 or IPv6" "— between the two servers; users can come over IPv4 either way"
+    choose __how 1 \
+      "4|IPv4|$__a4 — the usual one" \
+      "6|IPv6|$__a6 — when IPv4 between the servers is cut or unstable" \
+      "other|Another|type an address or a domain" || return 1
+  fi
+  case "$__how" in
+    4) __h=$__a4 ;;
+    6) __h=$__a6 ;;
+    *)
+      if [ -z "$__a4" ] || [ -z "$__a6" ]; then __def="$__a4$__a6"; fi
+      while true; do
+        ask __h "this server's public IP or domain" "$__def" v_host || return 1
+        if host_fits "$__h" "$__fam"; then break; fi
+      done ;;
+  esac
+  printf -v "$__v" '%s' "$__h"
+}
+
 # join_code <tunnel name> <public host> — prints the code for a server tunnel
 join_code() {
   local f="$CFGDIR/$1.toml" host=$2 kind port body
+  host="$(bracket "$host")"
   kind="$(tunnel_kind "$f")"
   port="$(cfg_get "$f" bind_addr)"; port="${port##*:}"
   case "$kind" in
@@ -483,6 +538,8 @@ join_code() {
       body+=";e=$(cfg_get "$f" encryption);pf=$(cfg_get "$f" performance)" ;;
     "direct server")
       body="v=1;k=d;a=$host:$port;tk=$(cfg_get "$f" token)"
+      # this side connects out: the other one only needs the port to listen on
+      if [ "$(cfg_get "$f" role)" = client ]; then port="$(cfg_get "$f" remote_addr)"; body="v=1;k=x;a=${port##*:};tk=$(cfg_get "$f" token)"; fi
       # the two tunnel addresses swap places on the other side
       body+=";l=$(cfg_get "$f" peer_ip);p=$(cfg_get "$f" local_ip);c=$(cfg_get "$f" carrier)"
       body+=";n=$(cfg_get "$f" paths);m=$(cfg_get "$f" auto_mtu);s=$(cfg_get "$f" sni_domain)" ;;
@@ -494,16 +551,12 @@ join_code() {
 # show_join <name> — ask for this server's public address, print the code and
 # what to do with it
 show_join() {
-  local n=$1 host def
-  def="$(public_ip)"
+  local n=$1 host="" out=""
+  if [ "$(cfg_get "$CFGDIR/$n.toml" role)" = client ]; then out=1; fi
   section "Join code for '$n'"
-  hint "The Kharej server needs this server's public address, the port, the token and"
-  hint "the settings. The code below carries all of it — paste it there, type nothing."
-  if [ -n "$def" ] && is_private_ip "$def"; then
-    warn "$def looks like a private address — enter the public IP or domain the Kharej server can reach"
-    def=""
-  fi
-  ask host "this server's public IP or domain" "$def" v_host || return 1
+  hint "The Kharej server needs the port, the token and the settings of this tunnel."
+  hint "The code below carries all of it — paste it there, type nothing."
+  if [ -z "$out" ]; then ask_own_address host "$(tunnel_family "$CFGDIR/$n.toml")" || return 1; fi
   printf '\n  %s%s%s\n\n' "$C_CYN" "$(join_code "$n" "$host")" "$C_RESET"
   local type=Reverse
   case "$(tunnel_kind "$CFGDIR/$n.toml")" in direct*) type=Direct ;; esac
@@ -694,8 +747,10 @@ next_direct_port() {
   local want=$1 p=3090 n b c again=1
   while [ $again -eq 1 ]; do
     again=0
-    for n in $(direct_tunnels server); do
+    for n in $(list_names); do
+      if ! grep -q '^\[direct\]' "$CFGDIR/$n.toml"; then continue; fi
       b="$(cfg_get "$CFGDIR/$n.toml" bind_addr)"; b="${b##*:}"
+      if [ -z "$b" ]; then continue; fi # it connects out and needs no port here
       c="$(cfg_get "$CFGDIR/$n.toml" paths)"; c="${c:-1}"
       if [ "$p" -lt $((b + c)) ] && [ "$b" -lt $((p + want)) ]; then p=$((b + c)); again=1; fi
     done
@@ -839,6 +894,8 @@ set_direct_ports() {
     set_key "$f" ports ""; set_key "$f" port_protocol ""
   fi
   set_key "$f" accept_udp ""
+  # without ports nothing else would tell that this dialling end is the Iran side
+  if [ "$(cfg_get "$f" role)" = client ]; then set_key "$f" side 'side = "iran"'; fi
   if [ -z "$(cfg_get "$f" web_port)" ]; then set_key "$f" web_port "web_port = $(next_web_port)"; fi
   if ! out="$("$BIN" -check -c "$f" 2>&1)"; then
     mv -f "$bak" "$f"; err "not changed: ${out#config: }"; return 1
@@ -907,6 +964,7 @@ write_direct() {
   {
     echo "[direct]"
     echo "role = \"$role\""
+    if [ -n "${D_SIDE:-}" ]; then echo "side = \"$D_SIDE\""; fi
     if [ "$role" = server ]; then echo "bind_addr = \"0.0.0.0:$addr\""; else echo "remote_addr = \"$addr\""; fi
     echo "token = \"$token\""
     echo "tun_name = \"pol-$name\""
@@ -929,15 +987,35 @@ write_direct() {
   } > "$CFGDIR/$name.toml"
 }
 
+# open_hint <carrier> <first port> <paths> — what the listening server must let in
+open_hint() {
+  case "$1" in
+    pck | sni) warn "allow inbound TCP on ports $2-$(($2 + $3 - 1)) in this server's firewall" ;;
+    icmp) warn "allow inbound ICMP (echo) in this server's firewall" ;;
+    gre | grekey | gretap | gre6) warn "allow inbound GRE (IP protocol 47) in this server's firewall, and at the datacenter if it has one" ;;
+    ipip) warn "allow inbound IPIP (IP protocol 4) in this server's firewall, and at the datacenter if it has one" ;;
+    *) warn "allow inbound UDP on ports $2-$(($2 + $3 - 1)) in this server's firewall, if it has one" ;;
+  esac
+}
+
+# create_direct <server|client> — the Iran or the Kharej side
 create_direct() {
-  local role=$1 name lip pip car spsrc="" sppeer="" sni="" paths amtu addr token net
-  D_PORTS=(); D_SHARE=(); D_PROTO=tcp; D_FEC=false
+  local role=$1 name lip pip car spsrc="" sppeer="" sni="" paths amtu addr token net dir listens khost
+  D_PORTS=(); D_SHARE=(); D_PROTO=tcp; D_FEC=false; D_SIDE=""
   net="$(next_tunnel_net)"
   if [ "$role" = server ]; then
-    step "Direct tunnel, Iran server" "— an encrypted L3 link; this side listens"
+    step "Direct tunnel, Iran server" "— an encrypted L3 link"
   else
-    step "Direct tunnel, Kharej server" "— an encrypted L3 link; this side connects out"
+    step "Direct tunnel, Kharej server" "— an encrypted L3 link"
   fi
+  step "Who connects?" "— users arrive at the Iran server either way; the same answer on both"
+  choose dir 1 \
+    "in|Kharej to Iran|the usual way" \
+    "out|Iran to Kharej|when the Iran datacenter lets nothing in from abroad" || return 1
+  if [ "$dir" = in ]; then
+    if [ "$role" = server ]; then listens=yes; else listens=no; fi
+  elif [ "$role" = server ]; then listens=no; D_SIDE=iran
+  else listens=yes; D_SIDE=kharej; fi
   ask name "tunnel name" "$(default_name l3)" v_new_direct_name || return 1
   if [ "$role" = server ]; then
     ask lip "this side's tunnel IP" "$net.1" v_tunnel_ip || return 1
@@ -953,44 +1031,66 @@ create_direct() {
     "spoof|spoof|UDP with a forged source IP (the datacenter must allow it)" \
     "pck|pck|hand-built TCP segments, no real connection" \
     "sni|sni|pck, preceded by a TLS ClientHello naming an allowed domain" \
-    "icmp|icmp|ICMP echo — when only ping gets through" || return 1
+    "icmp|icmp|ICMP echo — when only ping gets through" \
+    "gre|gre|GRE (IP protocol 47), encrypted — some routes let it through when TCP and UDP are cut" \
+    "grekey|grekey|GRE with a key" \
+    "gretap|gretap|GRE carrying Ethernet frames" \
+    "ipip|ipip|IP in IP (IP protocol 4)" \
+    "fou|fou|GRE inside UDP" \
+    "gue|gue|GRE inside UDP, with a GUE header" \
+    "gre6|gre6|GRE over IPv6 — both servers need IPv6" || return 1
+  if [ "$car" != udp ] && [ "$car" != spoof ]; then hint "choose the same carrier on the other server"; fi
   if [ "$car" = spoof ]; then ask spsrc "forged source IP" 10.10.10.10 v_ipv4 || return 1; fi
   if [ "$car" = sni ]; then ask sni "domain to name in the TLS ClientHello" www.cloudflare.com v_host || return 1; fi
-  ask paths "paths (parallel sockets, same on both sides)" 1 v_paths || return 1
+  # nothing in these packets tells paths apart
+  case "$car" in
+    gre | gretap | ipip | gre6) paths=1 ;;
+    *) ask paths "paths (parallel sockets, same on both sides)" 1 v_paths || return 1 ;;
+  esac
   if ask_yn "$(printf '  measure the route and set the MTU automatically? [%sY%s/n]:' "$C_CYN" "$C_RESET")" y; then amtu=true; else amtu=false; fi
 
+  if [ "$listens" = yes ]; then
+    if [ "$role" = server ]; then
+      ask addr "tunnel port (the Kharej server connects to it)" "$(next_direct_port "$paths")" v_port || return 1
+    else
+      ask addr "tunnel port (the Iran server connects to it)" "$(next_direct_port "$paths")" v_port || return 1
+    fi
+    if [ "$(carrier_family "$car")" != 6 ]; then
+      read -rp "  the other side's REAL IP, only if it uses carrier spoof (Enter = no): " sppeer || sppeer=""
+      if [ -n "$sppeer" ]; then v_ipv4 "$sppeer" || return 1; fi
+    fi
+  elif [ "$role" = server ]; then
+    while true; do
+      ask khost "the Kharej server's IP or domain (IPv4 or IPv6)" "" v_host || return 1
+      if host_fits "$khost" "$(carrier_family "$car")"; then break; fi
+    done
+    ask addr "tunnel port on the Kharej server" 3090 v_port || return 1
+    addr="$(bracket "$khost"):$addr"
+  else
+    ask addr "Iran server address (IP:PORT, an IPv6 as [IP]:PORT)" "" v_hostport || return 1
+  fi
   if [ "$role" = server ]; then
-    ask addr "tunnel port (the Kharej server connects to it)" "$(next_direct_port "$paths")" v_port || return 1
-    read -rp "  the other side's REAL IP, only if it uses carrier spoof (Enter = no): " sppeer || sppeer=""
-    if [ -n "$sppeer" ]; then v_ipv4 "$sppeer" || return 1; fi
     ask_direct_ports "$pip" "" || return 1
     if ask_yn "$(printf '\n  recover lost packets? (only for games and calls on a lossy route: 30%% more traffic, slower downloads) [y/%sN%s]:' "$C_CYN" "$C_RESET")" n; then D_FEC=true; fi
   else
-    ask addr "Iran server address (IP:PORT)" "" v_hostport || return 1
     ask token "token (shown on the Iran server)" "" v_token || return 1
   fi
 
   section "Summary"
   kv name "$name"; kv kind "direct tunnel, $(if [ "$role" = server ]; then printf Iran; else printf Kharej; fi) server"; kv "tunnel IPs" "$lip (this side)  <->  $pip"
   kv carrier "$car"; kv paths "$paths"; kv "auto MTU" "$amtu"
+  if [ "$listens" = yes ]; then kv listens "port $addr  (the other server connects to it)"; else kv "connects" "to $addr"; fi
   if [ "$role" = server ]; then
-    kv listens "port $addr  (the Kharej server connects to it)"
     if [ ${#D_PORTS[@]} -gt 0 ]; then kv public "${D_PORTS[*]}  ($(proto_label "$D_PROTO"))"; fi
     if [ "$D_FEC" = true ]; then kv recovery "on, 3 extra for every 10 packets"; fi
-  else
-    kv server "$addr"
   fi
   confirm_create || return 1
 
   if [ "$role" = server ]; then
     token="$(gen_token)" || return 1
-    case "$car" in
-      pck | sni) warn "allow inbound TCP on ports $addr-$((addr + paths - 1)) in this server's firewall" ;;
-      icmp) warn "allow inbound ICMP (echo) in this server's firewall" ;;
-      *) if [ "$paths" -gt 1 ]; then warn "open UDP ports $addr-$((addr + paths - 1)) in this server's firewall"; fi ;;
-    esac
   fi
-  write_direct "$name" "$role" "$addr" "$token" "$lip" "$pip" "$car" "$paths" "$amtu" "$sni" "$spsrc" "$sppeer"
+  if [ "$listens" = yes ]; then open_hint "$car" "$addr" "$paths"; fi
+  write_direct "$name" "$(if [ "$listens" = yes ]; then printf server; else printf client; fi)" "$addr" "$token" "$lip" "$pip" "$car" "$paths" "$amtu" "$sni" "$spsrc" "$sppeer"
   finish_create "$name" || return 1
   if [ "$role" = server ]; then apply_shares; show_join "$name" || true; else hint_direct_service "$lip"; fi
 }
@@ -1015,7 +1115,7 @@ create_from_code() {
   if ! v_token "$(code_field "$body" tk)"; then return 1; fi
   kind="$(code_field "$body" k)"; addr="$(code_field "$body" a)"; token="$(code_field "$body" tk)"
   # the code decides the type; say so when it is not the one picked on the way here
-  if [ "$want" = reverse ] && [ "$kind" = d ]; then warn "this code is for a direct tunnel — creating that"; fi
+  if [ "$want" = reverse ] && [[ "$kind" = d || "$kind" = x ]]; then warn "this code is for a direct tunnel — creating that"; fi
   if [ "$want" = direct ] && [ "$kind" = r ]; then warn "this code is for a reverse tunnel — creating that"; fi
 
   section "From the code"
@@ -1031,12 +1131,19 @@ create_from_code() {
       confirm_create || return 1
       write_client "$name" "$addr" "$tr" "$token" "$enc" "$perf" false
       finish_create "$name" ;;
-    d)
-      local lip pip car paths amtu sni
+    d | x)
+      local lip pip car paths amtu sni drole=client
+      D_SIDE=""
+      if [ "$kind" = x ]; then
+        drole=server; D_SIDE=kharej
+        if ! v_port "$addr"; then return 1; fi
+      fi
       lip="$(code_field "$body" l)"; pip="$(code_field "$body" p)"; car="$(code_field "$body" c)"
       paths="$(code_field "$body" n)"; amtu="$(code_field "$body" m)"; sni="$(code_field "$body" s)"
       if [ "$amtu" != false ]; then amtu=true; fi
-      kv kind "direct tunnel, Kharej server"; kv server "$addr"; kv "tunnel IPs" "$lip (this side)  <->  $pip"
+      kv kind "direct tunnel, Kharej server"
+      if [ "$kind" = x ]; then kv listens "port $addr  (the Iran server connects to it)"; else kv server "$addr"; fi
+      kv "tunnel IPs" "$lip (this side)  <->  $pip"
       kv carrier "${car:-udp}"; kv paths "${paths:-1}"
       if [ "$car" = spoof ]; then
         warn "carrier spoof needs a forged source set by hand — using udp on this side"
@@ -1046,7 +1153,13 @@ create_from_code() {
       ask name "tunnel name" "$(default_name l3)" v_new_direct_name || return 1
       confirm_create || return 1
       D_PORTS=(); D_PROTO=tcp; D_FEC=false
-      write_direct "$name" client "$addr" "$token" "$lip" "$pip" "${car:-udp}" "${paths:-1}" "$amtu" "$sni"
+      if [ "$kind" = x ]; then
+        if ss -tulnH 2>/dev/null | awk '{print $5}' | grep -E "[:.]$addr\$" >/dev/null; then
+          err "port $addr is already in use on this server — create the tunnel on the Iran server again with another port"; return 1
+        fi
+        open_hint "${car:-udp}" "$addr" "${paths:-1}"
+      fi
+      write_direct "$name" "$drole" "$addr" "$token" "$lip" "$pip" "${car:-udp}" "${paths:-1}" "$amtu" "$sni"
       finish_create "$name" || return 1
       hint_direct_service "$lip" ;;
     *) err "this code is for a kind of tunnel this version does not know — update pol (Install / update) and try again"; return 1 ;;
@@ -1094,8 +1207,8 @@ do_create() {
 
   page "New $type tunnel" "step 2 — which server is this?"
   choose side 1 \
-    "iran|Iran|users arrive here; it waits for the Kharej server — set this one up first" \
-    "kharej|Kharej|connects out to the Iran server — set it up second" || return 1
+    "iran|Iran|users arrive here — set this one up first" \
+    "kharej|Kharej|the service is here — set it up second" || return 1
 
   if [ "$side" = kharej ]; then
     page "New $type tunnel — Kharej" "step 3 — the details"
@@ -1205,8 +1318,12 @@ draw_tunnel() {
       kv kind "direct tunnel, $(if [ "$kind" = "direct server" ]; then printf Iran; else printf Kharej; fi) server — encrypted L3 link"
       kv carrier "$(cfg_get "$f" carrier)   paths $(cfg_get "$f" paths)   auto MTU $(cfg_get "$f" auto_mtu)"
       kv "tunnel IP" "$(cfg_get "$f" local_ip)  <->  $(cfg_get "$f" peer_ip)   (interface pol-$n)"
+      if [ "$(cfg_get "$f" role)" = server ]; then
+        kv listens "$(cfg_get "$f" bind_addr)  (the other server connects here)"
+      else
+        kv "connects" "to $(cfg_get "$f" remote_addr)"
+      fi
       if [ "$kind" = "direct server" ]; then
-        kv listens "$(cfg_get "$f" bind_addr)  (the Kharej server connects here)"
         p="$(list_ports "$f" | tr '\n' ' ')"
         if [ -n "$p" ]; then
           tr="$(cfg_get "$f" port_protocol)"
@@ -1215,8 +1332,6 @@ draw_tunnel() {
         else
           kv public "none — choose Public ports below to add some"
         fi
-      else
-        kv server "$(cfg_get "$f" remote_addr)"
       fi
       if [ -n "$(json_str "$ST_JSON" fec)" ]; then
         kv recovery "on ($(json_str "$ST_JSON" fec))   lost packets rebuilt: $(json_num "$ST_JSON" rebuilt_packets)"
@@ -1302,8 +1417,8 @@ do_conntest() {
     "kharej|Kharej|paste the link the Iran server printed" || return 1
   case "$c" in
     iran)
-      local host def; def="$(public_ip)"
-      ask host "this server's public IP (the other server dials it)" "$def" v_host || return 1
+      local host=""
+      ask_own_address host any || return 1
       "$BIN" -conntest -conntest-host "$host" ;;
     kharej)
       local link

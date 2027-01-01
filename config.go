@@ -334,7 +334,7 @@ var sectionKeys = map[string]map[string]string{
 	"server": {"bind_addr": kStr, "accept_udp": kBool, "peer_addr": kStr, "spoof_source": kStr, "ports": kArr},
 	"client": {"remote_addr": kStr, "remote_addrs": kArr, "edge_ip": kStr, "spoof_source": kStr,
 		"proxy_protocol": kBool, "connection_pool": kInt, "retry_interval": kInt},
-	"direct": {"role": kStr, "bind_addr": kStr, "remote_addr": kStr, "token": kStr, "tun_name": kStr,
+	"direct": {"role": kStr, "side": kStr, "bind_addr": kStr, "remote_addr": kStr, "token": kStr, "tun_name": kStr,
 		"local_ip": kStr, "peer_ip": kStr, "mtu": kInt, "carrier": kStr, "spoof_source": kStr,
 		"spoof_peer_ip": kStr, "sni_domain": kStr, "paths": kInt, "auto_mtu": kBool,
 		"log_level": kStr, "ports": kArr, "accept_udp": kBool, "port_protocol": kStr, "congestion": kStr,
@@ -485,7 +485,7 @@ func LoadConfig(path string) (*Config, error) {
 			return nil, fmt.Errorf("direct.mss_clamp must be 0 (automatic), -1 (off) or 500..9000")
 		}
 		switch d.Carrier {
-		case "udp", "icmp", "pck":
+		case "udp", "icmp", "pck", "gre", "grekey", "gretap", "ipip", "gre6", "fou", "gue":
 			// no carrier-specific required field
 		case "spoof":
 			if net.ParseIP(d.SpoofSource).To4() == nil {
@@ -496,9 +496,9 @@ func LoadConfig(path string) (*Config, error) {
 				return nil, fmt.Errorf("direct carrier \"sni\" needs sni_domain = a domain to name in the TLS ClientHello (one your route already reaches)")
 			}
 		case "tcp", "tcpmux", "ws", "wsmux", "wss", "wssmux", "spoofmux", "kcp", "quic":
-			return nil, fmt.Errorf("direct.carrier %q: reliable/stream carriers are refused on purpose (IP packets inside a reliable stream collapse under loss); use udp, spoof, pck, sni or icmp", d.Carrier)
+			return nil, fmt.Errorf("direct.carrier %q: reliable/stream carriers are refused on purpose (IP packets inside a reliable stream collapse under loss); use udp, spoof, pck, sni, icmp or one of the GRE family", d.Carrier)
 		default:
-			return nil, fmt.Errorf("direct.carrier must be one of udp, spoof, pck, sni, icmp; got %q", d.Carrier)
+			return nil, fmt.Errorf("direct.carrier must be one of udp, spoof, pck, sni, icmp, gre, grekey, gretap, ipip, gre6, fou, gue; got %q", d.Carrier)
 		}
 		if d.SpoofSource != "" && d.Carrier != "spoof" {
 			return nil, fmt.Errorf("direct.spoof_source only applies to carrier = \"spoof\"")
@@ -512,11 +512,23 @@ func LoadConfig(path string) (*Config, error) {
 		if d.Paths < 1 || d.Paths > directMaxPaths {
 			return nil, fmt.Errorf("direct.paths must be 1..%d", directMaxPaths)
 		}
+		if many, gre := greCarriers[d.Carrier]; gre {
+			if d.Paths > 1 && !many {
+				return nil, fmt.Errorf("direct: carrier %q has nothing in its packets to tell paths apart, so paths must be 1 (grekey, fou and gue can have more)", d.Carrier)
+			}
+			if net.ParseIP(d.LocalIP).To4() == nil || net.ParseIP(d.PeerIP).To4() == nil {
+				return nil, fmt.Errorf("direct: carrier %q needs IPv4 addresses in local_ip and peer_ip", d.Carrier)
+			}
+		}
 		if d.MTU < 576 || d.MTU > 65535-directOverhead {
 			return nil, fmt.Errorf("direct.mtu must be 576..%d", 65535-directOverhead)
 		}
 		if d.Role != "server" && d.Role != "client" {
 			return nil, fmt.Errorf("direct.role must be \"server\" or \"client\"")
+		}
+		// which server this is matters to the menu only: either side may listen
+		if side := sec.str("side", ""); side != "" && side != "iran" && side != "kharej" {
+			return nil, fmt.Errorf("direct.side must be \"iran\" or \"kharej\"; got %q", side)
 		}
 		if d.Token == "" {
 			return nil, fmt.Errorf("direct.token is required")

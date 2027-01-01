@@ -9,6 +9,7 @@ peer_ip  = "10.200.0.1"
 mtu = 1400
 
 carrier = "udp"                 # udp | spoof | pck | sni | icmp; each side chooses its own
+                                # or the same as the server: gre | grekey | gretap | ipip | fou | gue | gre6
 # spoof_source = "10.10.10.10"  # carrier = "spoof": forge this source IP (then set spoof_peer_ip on the server)
 # sni_domain = "www.cloudflare.com" # carrier = "sni": the domain named in the decoy TLS ClientHello
 paths = 1                       # SAME as the server

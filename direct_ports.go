@@ -105,7 +105,7 @@ func checkDirectPorts(d *DirectConfig) error {
 	}
 	clash := false
 	switch d.Carrier {
-	case "udp", "spoof":
+	case "udp", "spoof", "fou", "gue":
 		clash = d.UDP && d.Role == "server"
 	case "pck", "sni":
 		clash = d.TCP
