@@ -11,7 +11,7 @@ import (
 	"syscall"
 )
 
-const version = "0.8.0"
+const version = "0.8.1"
 
 func main() {
 	cfgPath := flag.String("c", "config.toml", "path to config file")

@@ -85,9 +85,13 @@ func TestInstallerIPv6AndIranDials(t *testing.T) {
 			CFGDIR=$here/iran; c=$(create_direct server <<<"$2" | code); [ -n "$c" ] || fail "$1: no code"
 			CFGDIR=$here/kharej; create_from_code direct <<<"$c"$'\n'"$1"$'\ny\n' >/dev/null
 		}
-		both a $'1\na\n\n\n1\n\ny\n\n\n8443=443\n\n1\nn\ny\n2\n'
+		both a $'1\n2\na\n\n\n1\n\ny\n\n8443=443\n\n1\nn\ny\n\n'
 		has iran/a.toml 'role = "server"'; has kharej/a.toml 'remote_addr = "[2001:db8::9]:3090"'
-		both b $'2\nb\n\n\n1\n\ny\n2001:db8::2\n3095\n9443=443\n\n1\nn\ny\n'
+		both b $'2\n2\nb\n\n\n1\n\ny\n192.0.2.9\n2001:db8::2\n3095\n9443=443\n\n1\nn\ny\n' # an IPv4 address is refused first
+		# IPv6 offers only the carriers that can use it: the second one is gre6
+		CFGDIR=$here/iran; create_direct server <<<$'1\n2\nc\n\n\n2\ny\n\n\nn\ny\n\n' >/dev/null; has iran/c.toml 'carrier = "gre6"'; mv iran/c.toml c.done
+		# a server without IPv6 is not asked
+		(public_ip6() { :; }; create_direct server <<<$'1\nd\n\n\n5\n\ny\n\n\n\nn\ny\n\n' >/dev/null; has iran/d.toml 'carrier = "icmp"'); mv iran/d.toml d.done
 		has iran/b.toml 'role = "client"'; has iran/b.toml 'side = "iran"'; has iran/b.toml 'remote_addr = "[2001:db8::2]:3095"'
 		has kharej/b.toml 'role = "server"'; has kharej/b.toml 'bind_addr = "0.0.0.0:3095"'; has kharej/b.toml 'side = "kharej"'
 		[ "$(tunnel_kind iran/b.toml)/$(tunnel_kind kharej/b.toml)" = "direct server/direct client" ] || fail "sides are mixed up"
